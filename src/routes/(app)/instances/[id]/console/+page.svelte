@@ -19,7 +19,7 @@
   import { Button } from '$lib/components/ui/button';
   import {
     ArrowLeft, Terminal, Activity, FileText, Database,
-    Clock, BarChart3, Key, Bell, Radio, Network, ShieldCheck
+    Clock, BarChart3, Key, Bell, Radio, Network, ShieldCheck, Archive
   } from 'lucide-svelte';
 
   export let data: any;
@@ -32,7 +32,7 @@
   let loading = true;
   let error = '';
 
-  type ViewId = 'console' | 'monitoring' | 'logs' | 'retention' | 'continuous-queries' | 'alerts' | 'mqtt' | 'tokens' | 'cluster' | 'audit';
+  type ViewId = 'console' | 'monitoring' | 'logs' | 'retention' | 'continuous-queries' | 'alerts' | 'mqtt' | 'tokens' | 'cluster' | 'audit' | 'backups';
   let activeView: ViewId = 'console';
   /**
    * The tab named in ?view=, kept in the URL so a reload or a shared link opens
@@ -95,6 +95,8 @@
     // not tell "off" from "not licensed" (both a 404), so there it shows only
     // when audit logging answers.
     { id: 'audit', label: 'Audit Log', icon: ShieldCheck, disabled: false, capability: 'audit_log', showWhen: ['available', 'disabled'] },
+    // Also shown when turned off in Arc's configuration, where it says how to turn it on.
+    { id: 'backups', label: 'Backups', icon: Archive, disabled: false, capability: 'backup', showWhen: ['available', 'disabled'] },
   ];
 
   let capabilities: CapabilitiesView | null = null;
@@ -123,6 +125,7 @@
   $: cqCapability = findCapability(capabilities, 'continuous_queries');
   $: tokensCapability = findCapability(capabilities, 'tokens');
   $: auditCapability = findCapability(capabilities, 'audit_log');
+  $: backupCapability = findCapability(capabilities, 'backup');
   $: visibleTabs = tabs
     .filter((t) => !t.capability || capabilityIn(capabilities, t.capability, t.showWhen ?? ['available']))
     .map((t) => (t.id === 'tokens' && (rbacServed || governanceServed) ? { ...t, label: 'Access' } : t));
@@ -259,6 +262,13 @@
               capability={auditCapability}
               on:recheck={() => loadCapabilities(true)}
             />
+          {/key}
+        {/await}
+      {:else if activeView === 'backups' && org}
+        <!-- Loaded on demand, like the Cluster view. -->
+        {#await import('$lib/components/backups/BackupsView.svelte') then mod}
+          {#key instanceId}
+            <svelte:component this={mod.default} orgId={org.id} {instanceId} capability={backupCapability} on:recheck={() => loadCapabilities(true)} />
           {/key}
         {/await}
       {:else if activeView === 'tokens' && org}
