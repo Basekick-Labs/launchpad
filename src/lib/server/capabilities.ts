@@ -71,8 +71,11 @@ const SWEEP_THRESHOLD = 256;
  * standing in, so one failed request does not hide the Cluster tab or turn
  * gated areas into "not enabled" (they read the license feature list from
  * it). Only what derives from that answer is older: the cluster state, the
- * version, the feature list and the node role the schedulers report. The
- * license (from /health), the token checks and every other probe stay fresh.
+ * version, the feature list, the cluster role (reader/compactor) used to mark
+ * a running scheduler as not running jobs on this node when Arc's scheduler
+ * answer does not say, and whether a licensed feature counts as available
+ * (the Enterprise section and one license notice). The license (from
+ * /health), the token checks and every other probe stay fresh.
  * Bounded twice: for this long after the first failure, and never with an
  * answer older than the success TTL plus this.
  */
