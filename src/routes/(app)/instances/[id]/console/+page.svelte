@@ -90,7 +90,10 @@
     // Also shown when licensed but turned off, where it explains the
     // single-node state instead of disappearing.
     { id: 'cluster', label: 'Cluster', icon: Network, disabled: false, capability: 'cluster', showWhen: ['available', 'disabled'] },
-    // Also shown when licensed but turned off in Arc's config, where it says how to turn it on.
+    // Also shown on a cluster licensed for audit logging but with it turned off
+    // in Arc's config, where it says how to turn it on. A standalone node does
+    // not tell "off" from "not licensed" (both a 404), so there it shows only
+    // when audit logging answers.
     { id: 'audit', label: 'Audit Log', icon: ShieldCheck, disabled: false, capability: 'audit_log', showWhen: ['available', 'disabled'] },
   ];
 

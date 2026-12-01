@@ -21,7 +21,9 @@ import {
   ARC_TIME_RE,
   AUDIT_PAGE_MAX,
   AUDIT_PAGE_SIZE,
+  CURSOR_SEEN_MAX,
   FILTER_TEXT_MAX,
+  isAfter,
   mergeNodePages,
   mergeStats,
   parseAuditEntries,
@@ -38,11 +40,9 @@ import {
 
 /** For the node reads, counted once the nodes are resolved. */
 const DEADLINE_MS = 10_000;
-/** A page is at most AUDIT_PAGE_MAX entries of a few hundred bytes each. */
+/** A read is at most AUDIT_PAGE_MAX + CURSOR_SEEN_MAX entries of a few hundred bytes each. */
 const LOGS_MAX_BYTES = 2 * 1024 * 1024;
 const STATS_MAX_BYTES = 256 * 1024;
-/** Arc pages with OFFSET; past this, narrow the filter instead. */
-export const MAX_OFFSET = 1_000_000;
 const CURSOR_MAX_LENGTH = 32 * 1024;
 const STATS_DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -114,9 +114,10 @@ export function decodeCursor(raw: string): Record<string, NodeCursor> | null {
   for (const [nodeId, v] of entries) {
     const c = v as Partial<NodeCursor> | null;
     if (!NODE_ID_RE.test(nodeId) || typeof c !== 'object' || c === null) return null;
-    if (typeof c.until !== 'string' || !ARC_TIME_RE.test(c.until) || Number.isNaN(Date.parse(c.until))) return null;
-    if (typeof c.offset !== 'number' || !Number.isSafeInteger(c.offset) || c.offset < 0 || c.offset > MAX_OFFSET) return null;
-    out[nodeId] = { until: c.until, offset: c.offset };
+    if (typeof c.until !== 'string' || !isGoTime(c.until)) return null;
+    if (!Array.isArray(c.seen) || c.seen.length > CURSOR_SEEN_MAX) return null;
+    if (!c.seen.every((id) => typeof id === 'number' && Number.isSafeInteger(id) && id >= 0)) return null;
+    out[nodeId] = { until: c.until, seen: [...c.seen] };
   }
   return out;
 }
@@ -131,11 +132,29 @@ export interface AuditQuery {
   cursor: Record<string, NodeCursor> | null;
 }
 
-/** An RFC 3339 time, normalised to UTC milliseconds (which Arc parses); null when invalid. */
+/**
+ * An RFC 3339 time, passed to Arc as given (Go's time.Parse reads it, with any
+ * offset and up to nanoseconds); null when invalid. Not rounded to
+ * milliseconds: an `until` at an event's exact time must still include it.
+ */
 function isoParam(raw: string): string | null {
-  if (!ARC_TIME_RE.test(raw)) return null;
-  const ms = Date.parse(raw);
-  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+  return isGoTime(raw) ? raw : null;
+}
+
+/**
+ * Whether the value is a time Go's time.Parse(time.RFC3339), and so Arc,
+ * accepts. JavaScript is laxer: it rolls 2026-02-30 over to March and reads
+ * hour 24. Slightly stricter than Go on offsets: an offset hour of 24, which
+ * Go accepts, is refused here.
+ */
+function isGoTime(raw: string): boolean {
+  if (!ARC_TIME_RE.test(raw) || Number.isNaN(Date.parse(raw))) return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(raw);
+  if (!m) return false;
+  const [y, mo, d, h, mi, s, oh, om] = m.slice(1).map((v) => (v === undefined ? 0 : Number(v)));
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  return day.getUTCFullYear() === y && day.getUTCMonth() === mo - 1 && day.getUTCDate() === d
+    && h <= 23 && mi <= 59 && s <= 59 && oh <= 23 && om <= 59;
 }
 
 /** A filter value Arc matches exactly; null when it is not a usable one. */
@@ -155,7 +174,8 @@ function parseScope(url: URL): { since: string | null; until: string | null; nod
     node: node || null,
   };
   if ((since && !out.since) || (until && !out.until)) return 'since and until are RFC 3339 times';
-  if (out.since && out.until && out.since > out.until) return 'since is after until';
+  // Compared as instants: the two may carry different offsets.
+  if (out.since && out.until && isAfter(out.since, out.until)) return 'since is after until';
   if (out.node !== null && !NODE_ID_RE.test(out.node)) return 'Invalid node id';
   return out;
 }
@@ -192,14 +212,14 @@ export function parseStatsQuery(url: URL): { since: string | null; node: string 
 // Events
 
 function logsPath(filter: AuditFilter, limit: number, from: NodeCursor | null): string {
-  const params = new URLSearchParams({ limit: String(limit) });
+  // Arc returns the rows at the cursor's instant again (until is inclusive): ask for that many more.
+  const params = new URLSearchParams({ limit: String(limit + (from?.seen.length ?? 0)) });
   if (filter.eventType) params.set('event_type', filter.eventType);
   if (filter.actor) params.set('actor', filter.actor);
   if (filter.database) params.set('database', filter.database);
   if (filter.since) params.set('since', filter.since);
   const until = from?.until ?? filter.until;
   if (until) params.set('until', until);
-  if (from && from.offset > 0) params.set('offset', String(from.offset));
   return `/api/v1/audit/logs?${params}`;
 }
 
@@ -213,9 +233,13 @@ async function readNodePage(n: PinnedNode, q: AuditQuery, from: NodeCursor | nul
     const r = refusal(a);
     return { status: status(n, r.state, r.issue), page: null };
   }
-  const parsed = parseAuditEntries(a.body, n.nodeId, q.limit);
+  const requested = q.limit + (from?.seen.length ?? 0);
+  const parsed = parseAuditEntries(a.body, n.nodeId, requested);
   if (!parsed) return { status: status(n, 'unreachable', issue('upstream_status', 'Arc returned an unreadable response')), page: null };
-  return { status: status(n, 'on', null), page: { ...parsed, nodeId: n.nodeId, requested: q.limit, from } };
+  // Ids are unique per node, so the ones the cursor names were shown already.
+  const seen = new Set(from?.seen ?? []);
+  const entries = seen.size ? parsed.entries.filter((e) => !seen.has(e.id)) : parsed.entries;
+  return { status: status(n, 'on', null), page: { ...parsed, entries, nodeId: n.nodeId, requested, from } };
 }
 
 const pageCache = new SharedCache<AuditPage>({ ttlMs: 5000, errorTtlMs: () => 0, maxEntries: 64 });
@@ -237,10 +261,11 @@ export function getAuditPage(t: ClusterTarget, q: AuditQuery, opts: ClusterOptio
     const signal = AbortSignal.timeout(DEADLINE_MS);
     const reads = await Promise.all(toRead.map((n) => readNodePage(n, q, from(n.nodeId), t, opts, signal)));
     const merged = mergeNodePages(reads.flatMap((r) => (r.page ? [r.page] : [])), q.limit);
+    const early = issue('stopped_early', 'Stopped reading older events from this node: reload or narrow the filter to see them');
     return {
       allNodes: all.map((n) => n.nodeId),
       nodes: [
-        ...reads.map((r) => r.status),
+        ...reads.map((r) => (merged.stopped.includes(r.status.nodeId) ? { ...r.status, issue: early } : r.status)),
         ...gone.map((nodeId) => ({ nodeId, source: null, state: 'unreachable' as const, issue: issue('not_found') })),
       ],
       events: merged.events,

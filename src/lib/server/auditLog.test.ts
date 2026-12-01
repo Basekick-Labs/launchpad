@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { decodeCursor, encodeCursor, getAuditPage, getAuditStats, parseAuditQuery, parseStatsQuery, resetAuditCachesForTests, type AuditQuery } from './auditLog';
 import { resetClusterCachesForTests } from './clusterNodes';
-import type { AuditFilter } from '../auditLog';
+import { isAfter, type AuditFilter } from '../auditLog';
 
 /**
  * Fake Arc nodes serving /api/v1/audit/* the way internal/api/audit_routes.go
@@ -16,7 +16,7 @@ interface Fake {
   id: string;
   port: number;
   server: http.Server;
-  audit: 'on' | 'off' | 'unlicensed';
+  audit: 'on' | 'off' | 'unlicensed' | 'proxy404';
   rows: Row[];
   /** Query strings of the /api/v1/audit/logs requests received. */
   seen: URLSearchParams[];
@@ -54,18 +54,21 @@ function handler(id: string) {
     if (p === '/api/v1/cluster/local') return send(200, { id, cluster_name: 'aud' });
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { error: 'Unauthorized' });
     if (p.startsWith('/api/v1/audit') && n.audit === 'off') return send(404, { success: false, error: `Cannot GET ${p}` });
+    // A proxy in front of Arc, or a path it does not route: a 404 that is not Arc's own "Cannot GET".
+    if (p.startsWith('/api/v1/audit') && n.audit === 'proxy404') return send(404, { error: 'Not Found' });
     if (p.startsWith('/api/v1/audit') && n.audit === 'unlicensed') {
       return send(403, { success: false, error: "Audit logging requires an enterprise license with the 'audit_logging' feature enabled" });
     }
     if (p === '/api/v1/audit/logs') {
       n.seen.push(q);
-      const since = q.get('since') ? Date.parse(q.get('since') as string) : -Infinity;
-      const until = q.get('until') ? Date.parse(q.get('until') as string) : Infinity;
+      const since = q.get('since');
+      const until = q.get('until');
+      // Arc compares instants, below the millisecond too, and orders by time only.
       const match = n.rows
         .filter((r) => (!q.get('event_type') || r.event_type === q.get('event_type')) && (!q.get('actor') || r.actor === q.get('actor')))
         .filter((r) => !q.get('database') || r.database === q.get('database'))
-        .filter((r) => Date.parse(r.timestamp) >= since && Date.parse(r.timestamp) <= until)
-        .sort((x, y) => Date.parse(y.timestamp) - Date.parse(x.timestamp));
+        .filter((r) => (!since || !isAfter(since, r.timestamp)) && (!until || !isAfter(r.timestamp, until)))
+        .sort((x, y) => (isAfter(y.timestamp, x.timestamp) ? 1 : isAfter(x.timestamp, y.timestamp) ? -1 : 0));
       const offset = Number(q.get('offset') ?? 0);
       const data = match.slice(offset, offset + Number(q.get('limit') ?? 100));
       // A nil Go slice marshals as null.
@@ -139,7 +142,7 @@ describe('getAuditPage', () => {
     expect(first.events.map((e) => `${e.nodeId}${e.id}`)).toEqual(['a3', 'b2']);
     expect(first.next).not.toBeNull();
 
-    // Written after the first page: must not shift what the next pages return.
+    // Written after the first page: newer than everything, so it waits for a reload.
     nodes.a.rows.push(row(4, 59));
 
     const shown = [...first.events];
@@ -150,9 +153,50 @@ describe('getAuditPage', () => {
       next = p.next;
     }
     expect(shown.map((e) => `${e.nodeId}${e.id}`)).toEqual(['a3', 'b2', 'a2', 'b1', 'a1']);
-    // Later pages ask each node for events up to its first-page newest.
+    // Later pages ask each node for events up to the last one shown, plus the ids shown at that instant again.
     expect(nodes.a.seen[1].get('until')).toBe(at(50));
-    expect(nodes.a.seen[1].get('offset')).toBe('1');
+    expect(nodes.a.seen[1].get('limit')).toBe('3');
+    expect(nodes.a.seen[1].has('offset')).toBe(false);
+  });
+
+  it('neither repeats nor skips when an event older than the cursor arrives between pages', async () => {
+    // Arc stamps an event with its request's start time and stores it when the
+    // request ends: a slow request's event lands after newer ones were read.
+    nodes.a.rows = [row(1, 10), row(2, 20), row(3, 30), row(4, 40), row(5, 50)];
+    const tgt = target();
+    const first = await getAuditPage(tgt, query({ limit: 2 }), opts);
+    expect(first.events.map((e) => e.id)).toEqual([5, 4]);
+    nodes.a.rows.push(row(6, 45)); // between the newest shown and the cursor: on reload only
+    nodes.a.rows.push(row(7, 35)); // older than the cursor: in this walk
+    const shown = [...first.events];
+    let next = first.next;
+    while (next) {
+      const p = await getAuditPage(tgt, query({ limit: 2, cursor: decodeCursor(next) }), opts);
+      shown.push(...p.events);
+      next = p.next;
+    }
+    expect(shown.map((e) => e.id)).toEqual([5, 4, 7, 3, 2, 1]);
+  });
+
+  it('pages through events that share one instant, whatever order Arc returns them in', async () => {
+    const same = '2026-11-13T10:30:00.123456789Z';
+    nodes.a.rows = [row(1, 10), ...[2, 3, 4, 5, 6].map((id) => ({ ...row(id, 0), timestamp: same })), row(7, 50)];
+    // Arc has no id tiebreak: give the tie group a different order on every read.
+    const shuffle = () => { nodes.a.rows.reverse(); };
+    const tgt = target();
+    const shown: number[] = [];
+    let next: string | null = null;
+    do {
+      const p = await getAuditPage(tgt, query({ limit: 2, cursor: next ? decodeCursor(next) : null }), opts);
+      shown.push(...p.events.map((e) => e.id));
+      next = p.next;
+      shuffle();
+    } while (next);
+    expect(shown[0]).toBe(7);
+    expect(shown.at(-1)).toBe(1);
+    expect([...shown].sort((x, y) => x - y)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    // The tie group's instant reaches Arc untouched.
+    expect(nodes.a.seen.slice(1).some((q) => q.get('until') === same)).toBe(true);
   });
 
   it('stops reading a node once it has no more', async () => {
@@ -196,6 +240,23 @@ describe('getAuditPage', () => {
     expect(p.events).toEqual([]);
   });
 
+  it('names a node whose walk ended early instead of passing it off as complete', async () => {
+    // A full page of rows Launchpad cannot use (here: a method it does not accept).
+    nodes.a.rows = [row(1, 10, { method: 'post' }), row(2, 20, { method: 'post' }), row(3, 5)];
+    const p = await getAuditPage(target(), query({ limit: 2 }), opts);
+    expect(p.events).toEqual([]);
+    expect(p.next).toBeNull();
+    expect(p.nodes[0]).toMatchObject({ state: 'on', issue: { code: 'stopped_early' } });
+  });
+
+  it('calls a node off only on Arc\'s own 404 for the route', async () => {
+    nodes.a.audit = 'off';
+    expect((await getAuditPage(target(), query(), opts)).nodes[0]).toMatchObject({ state: 'off', issue: { code: 'audit_off' } });
+    resetAuditCachesForTests();
+    nodes.a.audit = 'proxy404';
+    expect((await getAuditPage(target(), query(), opts)).nodes[0]).toMatchObject({ state: 'unreachable', issue: { code: 'upstream_status' } });
+  });
+
   it('reports a rejected token per node', async () => {
     const p = await getAuditPage({ ...target(), admin_token: 'wrong' }, query(), opts);
     expect(p.nodes[0]).toMatchObject({ state: 'refused', issue: { code: 'token_rejected' } });
@@ -225,13 +286,20 @@ describe('getAuditStats', () => {
 describe('request parameters', () => {
   const url = (qs: string) => new URL(`http://lp/audit?${qs}`);
 
-  it('reads a full query and normalises times to UTC', () => {
+  it('reads a full query and passes times to Arc as given', () => {
     expect(parseAuditQuery(url('event_type=auth.failed&actor=ci%20bot&database=prod&since=2026-11-13T11:00:00%2B01:00&node=w1&limit=50'))).toEqual({
-      filter: { eventType: 'auth.failed', actor: 'ci bot', database: 'prod', since: '2026-11-13T10:00:00.000Z', until: null, node: 'w1' },
+      filter: { eventType: 'auth.failed', actor: 'ci bot', database: 'prod', since: '2026-11-13T11:00:00+01:00', until: null, node: 'w1' },
       limit: 50,
       cursor: null,
     });
     expect(parseAuditQuery(url(''))).toMatchObject({ limit: 100, cursor: null, filter: NO_FILTER });
+    // An event's exact time stays exact: rounded to the millisecond, until would leave that event out.
+    expect(parseAuditQuery(url('until=2026-11-13T10:00:00.123456789Z'))).toMatchObject({ filter: { until: '2026-11-13T10:00:00.123456789Z' } });
+    // Bounds with different offsets are compared as instants: 07:30-03:00 is 10:30Z.
+    expect(typeof parseAuditQuery(url('since=2026-11-13T10:00:00Z&until=2026-11-13T07:30:00-03:00'))).toBe('object');
+    expect(parseAuditQuery(url('since=2026-11-13T07:30:00-03:00&until=2026-11-13T10:00:00Z'))).toBe('since is after until');
+    expect(typeof parseAuditQuery(url('since=2026-11-13T10:00:00.000000001Z&until=2026-11-13T10:00:00.000000001Z'))).toBe('object');
+    expect(parseAuditQuery(url('since=2026-11-13T10:00:00.000000002Z&until=2026-11-13T10:00:00.000000001Z'))).toBe('since is after until');
   });
 
   it('refuses what Arc would reject or Launchpad would not bound', () => {
@@ -251,27 +319,38 @@ describe('request parameters', () => {
       expect(typeof parseAuditQuery(url(qs)), qs).toBe('string');
     }
     expect(typeof parseStatsQuery(url('since=nope'))).toBe('string');
-    expect(parseStatsQuery(url('since=2026-11-13T10:00:00Z&node=a'))).toEqual({ since: '2026-11-13T10:00:00.000Z', node: 'a' });
+    // JavaScript reads these; Go's time.Parse, and so Arc, rejects them.
+    for (const t of ['2026-02-30T00:00:00Z', '2026-11-13T24:00:00Z', '2026-11-13T10:60:00Z', '2026-11-13T10:00:60Z', '2026-11-13T10:00:00+24:00', '2025-02-29T00:00:00Z']) {
+      expect(typeof parseAuditQuery(url(`until=${encodeURIComponent(t)}`)), t).toBe('string');
+      expect(typeof parseStatsQuery(url(`since=${encodeURIComponent(t)}`)), t).toBe('string');
+    }
+    expect(typeof parseAuditQuery(url('since=2028-02-29T23:59:59.999999999-03:00'))).toBe('object');
+    expect(parseStatsQuery(url('since=2026-11-13T10:00:00Z&node=a'))).toEqual({ since: '2026-11-13T10:00:00Z', node: 'a' });
   });
 
   it('round-trips a cursor and refuses a tampered one', () => {
-    const c = { a: { until: '2026-11-13T10:00:00.123456789Z', offset: 100 } };
+    const c = { a: { until: '2026-11-13T10:00:00.123456789Z', seen: [100, 99] } };
     const encoded = encodeCursor(c) as string;
     expect(decodeCursor(encoded)).toEqual(c);
     expect(encodeCursor({})).toBeNull();
     const bad = (v: unknown) => decodeCursor(Buffer.from(JSON.stringify(v)).toString('base64url'));
-    expect(bad({ a: { until: 'tomorrow', offset: 1 } })).toBeNull();
-    expect(bad({ a: { until: '2026-11-13T10:00:00Z', offset: -1 } })).toBeNull();
-    expect(bad({ a: { until: '2026-11-13T10:00:00Z', offset: 2_000_000 } })).toBeNull();
-    expect(bad({ 'no/slash': { until: '2026-11-13T10:00:00Z', offset: 0 } })).toBeNull();
+    expect(bad({ a: { until: 'tomorrow', seen: [] } })).toBeNull();
+    expect(bad({ a: { until: '2026-11-13T10:00:00Z', seen: [-1] } })).toBeNull();
+    expect(bad({ a: { until: '2026-11-13T10:00:00Z', seen: [1.5] } })).toBeNull();
+    expect(bad({ a: { until: '2026-11-13T10:00:00Z', seen: ['1'] } })).toBeNull();
+    expect(bad({ a: { until: '2026-11-13T10:00:00Z', seen: 3 } })).toBeNull();
+    expect(bad({ a: { until: '2026-11-13T10:00:00Z' } })).toBeNull();
+    expect(bad({ a: { until: '2026-11-13T10:00:00Z', seen: Array.from({ length: 201 }, (_, i) => i) } })).toBeNull();
+    expect(bad({ a: { until: '2026-02-30T10:00:00Z', seen: [] } })).toBeNull();
+    expect(bad({ 'no/slash': { until: '2026-11-13T10:00:00Z', seen: [] } })).toBeNull();
     expect(bad({})).toBeNull();
     expect(bad([])).toBeNull();
   });
 
   it('keeps node ids that spell Object.prototype keys as plain entries', () => {
-    const c = JSON.parse('{"__proto__":{"until":"2026-11-13T10:00:00Z","offset":3},"constructor":{"until":"2026-11-13T10:00:00Z","offset":1}}');
+    const c = JSON.parse('{"__proto__":{"until":"2026-11-13T10:00:00Z","seen":[3]},"constructor":{"until":"2026-11-13T10:00:00Z","seen":[1]}}');
     const decoded = decodeCursor(Buffer.from(JSON.stringify(c)).toString('base64url'));
     expect(Object.keys(decoded ?? {})).toEqual(['__proto__', 'constructor']);
-    expect(decoded?.['__proto__']).toEqual({ until: '2026-11-13T10:00:00Z', offset: 3 });
+    expect(decoded?.['__proto__']).toEqual({ until: '2026-11-13T10:00:00Z', seen: [3] });
   });
 });

@@ -7,6 +7,7 @@
     inputToIso,
     KNOWN_EVENT_TYPES,
     rangeBounds,
+    showTurnOnPanel,
     type AuditEvent,
     type AuditFilter,
     type AuditNodeStatus,
@@ -25,7 +26,11 @@
 
   export let orgId: string;
   export let instanceId: string;
-  /** The audit_log capability: 'disabled' explains how to turn it on instead of loading. */
+  /**
+   * The audit_log capability. Only the endpoint node is probed, so 'disabled'
+   * shows how to turn audit logging on until the nodes have answered; the
+   * panel stays only when every node says it is off.
+   */
   export let capability: CapabilityView | null = null;
 
   const dispatch = createEventDispatcher<{ recheck: void }>();
@@ -56,6 +61,8 @@
   let stats: AuditStats | null = null;
   /** The node the counts are for; null for every node. */
   let statsNode: string | null = null;
+  /** The counts were asked without a start, so Arc counted its default: the last 24 hours. */
+  let statsDefaultWindow = false;
   let statsError: string | null = null;
   let expanded: string | null = null;
   let now = Date.now();
@@ -63,7 +70,7 @@
   let listAbort: AbortController | null = null;
   let statsAbort: AbortController | null = null;
 
-  $: disabled = capability?.state === 'disabled';
+  $: disabled = showTurnOnPanel(page, applied?.node ?? null, capability?.state ?? null, error);
   $: allNodes = page?.allNodes ?? [];
   $: clustered = allNodes.length > 1 || (allNodes.length === 1 && allNodes[0] !== 'standalone');
   $: typeSuggestions = [...new Set([...(stats?.byType.map((s) => s.eventType) ?? []), ...KNOWN_EVENT_TYPES])].sort();
@@ -118,7 +125,7 @@
       page = p;
       events = p.events;
       next = p.next;
-      missing = new Map(p.nodes.filter((n) => n.state !== 'on').map((n) => [n.nodeId, n]));
+      missing = new Map(p.nodes.filter((n) => n.state !== 'on' || n.issue).map((n) => [n.nodeId, n]));
       sources = sourcesOf(p.nodes, new Map());
       expanded = null;
       error = null;
@@ -139,11 +146,11 @@
     try {
       const p = await getAuditEvents(orgId, instanceId, applied, next, ctl.signal);
       if (listAbort !== ctl) return;
-      // An event written while paging can shift a node's offsets by one: never list it twice.
+      // The cursor already excludes what was shown; this only guards the list against a repeat.
       const seen = new Set(events.map(key));
       events = [...events, ...p.events.filter((e) => !seen.has(key(e)))];
       next = p.next;
-      for (const n of p.nodes) if (n.state !== 'on' && !missing.has(n.nodeId)) missing.set(n.nodeId, n);
+      for (const n of p.nodes) if ((n.state !== 'on' || n.issue) && !missing.has(n.nodeId)) missing.set(n.nodeId, n);
       missing = missing;
       sources = sourcesOf(p.nodes, sources);
       moreError = null;
@@ -162,6 +169,7 @@
       if (statsAbort === ctl) {
         stats = s;
         statsNode = f.node;
+        statsDefaultWindow = f.since === null;
         statsError = null;
       }
     } catch (err) {
@@ -186,10 +194,15 @@
     load();
   }
 
-  // Also once "Check again" finds audit logging turned on.
+  // Read every node even when the endpoint's capability says off: another node may have it on.
   let started = false;
-  $: if (!disabled && !started) {
+  $: if (!started) {
     started = true;
+    load();
+  }
+
+  function recheck() {
+    dispatch('recheck');
     load();
   }
   onDestroy(() => {
@@ -252,9 +265,10 @@ include_reads = false</pre>
         environment, which overrides arc.toml. <code class={code}>include_reads = true</code> also records GET requests, which
         is high volume. Then restart the Arc server{clustered ? ', on every node' : ''}.
       </p>
-      <Button class="mt-4" variant="outline" size="sm" on:click={() => dispatch('recheck')}>
+      <Button class="mt-4" variant="outline" size="sm" on:click={recheck} disabled={loading}>
         <RefreshCw class="mr-2 h-4 w-4" /> Check again
       </Button>
+      {#if error}<p class="mt-2 text-xs text-destructive" role="alert">Could not check: {error}.</p>{/if}
     </div>
   {:else}
     <form class="mb-3 flex flex-wrap items-end gap-2" on:submit|preventDefault={load} aria-label="Filter audit events">
@@ -308,7 +322,7 @@ include_reads = false</pre>
     {#if stats || statsError}
       <section class="mb-3 rounded-lg border bg-card p-3 text-sm" aria-labelledby="audit-summary">
         <h3 id="audit-summary" class="text-xs font-semibold uppercase text-muted-foreground">
-          Events since {stats ? formatDateTime(stats.since, $timezone) : '…'}{statsNode ? ` on ${statsNode}` : clustered ? ', all nodes' : ''}
+          {statsDefaultWindow ? 'Events in the last 24 hours, since' : 'Events since'} {stats ? formatDateTime(stats.since, $timezone) : '…'}{statsNode ? ` on ${statsNode}` : clustered ? ', all nodes' : ''}
         </h3>
         {#if statsError}
           <p class="mt-1 text-xs text-muted-foreground">Could not count events: {statsError}.</p>
@@ -337,7 +351,9 @@ include_reads = false</pre>
     {#if missing.size}
       <div class="mb-3 rounded-lg border border-yellow-200 bg-yellow-50 p-3 text-sm text-yellow-900 dark:border-yellow-800 dark:bg-yellow-950 dark:text-yellow-100" role="status">
         {#if clustered}
-          <p>Events from {missing.size === 1 ? 'this node are' : 'these nodes are'} not included. Arc keeps audit events on each node separately.</p>
+          <p>Events from {missing.size === 1 ? 'this node are' : 'these nodes are'} not all included. Arc keeps audit events on each node separately.</p>
+        {:else if [...missing.values()].every((n) => n.state === 'on')}
+          <p>Not every older event could be listed.</p>
         {:else}
           <p>Arc did not return its audit log.</p>
         {/if}
@@ -452,6 +468,12 @@ include_reads = false</pre>
         {/if}
       </div>
       {#if moreError}<p class="mt-2 text-xs text-destructive" role="alert">Could not load older events: {moreError}.</p>{/if}
+      {#if events.length}
+        <p class="mt-2 text-xs text-muted-foreground">
+          Arc stamps an event with the time its request started and records it when the request ends, so a slow request can
+          appear after newer ones were listed. Reload to see such events.
+        </p>
+      {/if}
     {/if}
   {/if}
 </div>

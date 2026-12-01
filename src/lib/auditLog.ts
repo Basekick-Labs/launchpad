@@ -145,12 +145,10 @@ export function parseAuditEntry(raw: unknown, nodeId: string): AuditEvent | null
   };
 }
 
-/** A /api/v1/audit/logs answer: the usable entries, and where they sat in what Arc sent. */
+/** A /api/v1/audit/logs answer: the usable entries, and how many rows Arc sent. */
 export interface ParsedEntries {
   entries: AuditEvent[];
-  /** Each entry's position among the rows Arc returned. */
-  positions: number[];
-  /** Rows Arc returned, usable or not: what its OFFSET counts. */
+  /** Rows Arc returned, usable or not: fewer than asked for means the node has no more. */
   received: number;
   /** Timestamp of the first (newest) row Arc returned; null when there were none. */
   newest: string | null;
@@ -158,23 +156,19 @@ export interface ParsedEntries {
 
 /**
  * Entries of a /api/v1/audit/logs body; null when the body is not one. A row
- * that cannot be used is skipped, but still counted where Arc counts it, so
- * paging neither repeats nor skips around it.
+ * that cannot be used is skipped, but still counted in `received`.
  */
 export function parseAuditEntries(body: unknown, nodeId: string, max: number): ParsedEntries | null {
   const data = obj(body)?.data;
   // Arc sends `data: null` when nothing matches (a nil Go slice).
-  if (data === null) return { entries: [], positions: [], received: 0, newest: null };
+  if (data === null) return { entries: [], received: 0, newest: null };
   if (!Array.isArray(data)) return null;
   const rows = data.slice(0, max);
-  const out: ParsedEntries = { entries: [], positions: [], received: rows.length, newest: null };
-  rows.forEach((row, i) => {
+  const out: ParsedEntries = { entries: [], received: rows.length, newest: null };
+  for (const row of rows) {
     const e = parseAuditEntry(row, nodeId);
-    if (e) {
-      out.entries.push(e);
-      out.positions.push(i);
-    }
-  });
+    if (e) out.entries.push(e);
+  }
   const first = obj(rows[0])?.timestamp;
   out.newest = typeof first === 'string' && ARC_TIME_RE.test(first) && !Number.isNaN(Date.parse(first)) ? first : out.entries[0]?.timestamp ?? null;
   return out;
@@ -207,6 +201,13 @@ export function timeKey(ts: string): [number, number] {
   return [ms, Number((frac.slice(3) + '000000').slice(0, 6))];
 }
 
+/** Whether RFC 3339 time `a` is a later instant than `b`, below the millisecond too. */
+export function isAfter(a: string, b: string): boolean {
+  const [am, an] = timeKey(a);
+  const [bm, bn] = timeKey(b);
+  return am > bm || (am === bm && an > bn);
+}
+
 /** Newest first; ties broken by node and then Arc's row id, so the order is total. */
 export function compareEvents(a: AuditEvent, b: AuditEvent): number {
   const [am, an] = timeKey(a.timestamp);
@@ -220,14 +221,34 @@ export function compareEvents(a: AuditEvent, b: AuditEvent): number {
 // ---------------------------------------------------------------------------
 // Merging pages from several nodes
 
+/** Ids kept per node in a cursor; a tie group this large at one instant on one node does not occur in practice. */
+export const CURSOR_SEEN_MAX = 200;
+
 /**
- * Where to continue reading one node. `until` is the newest timestamp the node
- * returned on the first page: later pages ask for events up to it, so events
- * written meanwhile do not shift the offsets.
+ * Where to continue reading one node: a keyset, not an offset. Arc stamps an
+ * event with its request's start time but stores it after the response, in
+ * batches (internal/audit/middleware.go), so an event older than the newest
+ * one shown can still arrive between two page reads. Counted by OFFSET it
+ * would shift the rows after it: one shown twice, another never. Instead the
+ * next read asks for events up to the last one shown (Arc's `until` is
+ * inclusive) and drops the ids already shown at that exact instant; Arc orders
+ * by time only, so ties are settled here by id.
+ *
+ * What this cannot do: an event that arrives late with a time older than the
+ * newest event shown but newer than the last one shown is above the cursor,
+ * so it appears on the next reload, not in the pages being walked. One older
+ * than every event shown is below the cursor and is listed. A node that fails
+ * during the walk is read again only on reload.
+ *
+ * Two improbable cases end a node's walk early instead of looping: a full
+ * page of rows Launchpad cannot use, and more than CURSOR_SEEN_MAX events at
+ * one instant (Arc stamps nanoseconds). The page names such a node.
  */
 export interface NodeCursor {
+  /** Timestamp of the last event shown, exactly as Arc sent it (nanoseconds kept). */
   until: string;
-  offset: number;
+  /** Ids already shown at exactly `until`. */
+  seen: number[];
 }
 
 /** What one node returned for a page. */
@@ -235,7 +256,7 @@ export interface NodePage extends ParsedEntries {
   nodeId: string;
   /** How many rows were asked for: fewer back means the node has no more. */
   requested: number;
-  /** Where this read started; null on the first page. */
+  /** Where this read started; null on the first page. `entries` no longer holds its `seen` ids. */
   from: NodeCursor | null;
 }
 
@@ -243,14 +264,16 @@ export interface MergedPage {
   events: AuditEvent[];
   /** Nodes with events left to read, and where; empty when every node is done. */
   next: Record<string, NodeCursor>;
+  /** Nodes whose walk ended early with events left (see NodeCursor). */
+  stopped: string[];
 }
 
 /**
  * Merge the nodes' pages, newest first, into one page of `limit` events, and
  * say where each node continues. Each node's entries are taken in the order
- * Arc returned them, so what a node continues from is exactly the prefix
- * used, counted in Arc's rows. A node is done once it returned fewer rows
- * than asked for and all of them were used.
+ * Arc returned them (newest first), so what a node used is a prefix and its
+ * cursor is the last event of that prefix. A node is done once it returned
+ * fewer rows than asked for and all of them were used.
  */
 export function mergeNodePages(pages: NodePage[], limit: number): MergedPage {
   const taken = pages.map(() => 0);
@@ -266,14 +289,31 @@ export function mergeNodePages(pages: NodePage[], limit: number): MergedPage {
   }
   // Node ids are Arc config and may spell an Object.prototype key.
   const next: Record<string, NodeCursor> = Object.create(null);
+  const stopped: string[] = [];
   pages.forEach((p, i) => {
     const left = taken[i] < p.entries.length;
     if (!p.newest || (!left && p.received < p.requested)) return;
-    // Rows used, in Arc's count: up to the first entry not shown, or all of them.
-    const used = left ? p.positions[taken[i]] : p.received;
-    next[p.nodeId] = { until: p.from?.until ?? p.newest, offset: (p.from?.offset ?? 0) + used };
+    // A full page Launchpad could not use a row of: stop here rather than ask for it again forever.
+    if (p.entries.length === 0) {
+      stopped.push(p.nodeId);
+      return;
+    }
+    if (taken[i] === 0) {
+      // Nothing of this node was shown: continue where this read started.
+      next[p.nodeId] = p.from ?? { until: p.newest, seen: [] };
+      return;
+    }
+    const until = p.entries[taken[i] - 1].timestamp;
+    const atUntil = p.entries.slice(0, taken[i]).filter((e) => e.timestamp === until).map((e) => e.id);
+    // A tie group can span pages: keep what earlier pages showed at the same instant.
+    const seen = p.from && p.from.until === until ? [...p.from.seen, ...atUntil] : atUntil;
+    if (seen.length > CURSOR_SEEN_MAX) {
+      stopped.push(p.nodeId);
+      return;
+    }
+    next[p.nodeId] = { until, seen };
   });
-  return { events, next };
+  return { events, next, stopped };
 }
 
 /** Event types and counts from every node, most frequent first. */
@@ -351,7 +391,7 @@ export type NodeAuditState =
 
 /** Why a node is not 'on': a code for logic, a sentence (written by Launchpad) to show. */
 export interface AuditNodeIssue {
-  code: ClusterErrorCode | 'audit_off' | 'not_licensed';
+  code: ClusterErrorCode | 'audit_off' | 'not_licensed' | 'stopped_early';
   message: string;
 }
 
@@ -372,6 +412,17 @@ export interface AuditPage {
   /** Opaque: pass back with the same filter for older events; null when there are none. */
   next: string | null;
   loadedAt: number;
+}
+
+/**
+ * Whether the view shows how to turn audit logging on instead of the events.
+ * Only the endpoint node is probed for the capability, so it decides only
+ * until the nodes have answered; then the panel shows only when every node
+ * read answered off and no node filter narrowed the read to one of them.
+ */
+export function showTurnOnPanel(page: Pick<AuditPage, 'nodes'> | null, nodeFilter: string | null, capabilityState: string | null, error: string | null): boolean {
+  if (page) return !nodeFilter && page.nodes.length > 0 && page.nodes.every((n) => n.state === 'off');
+  return capabilityState === 'disabled' && error === null;
 }
 
 export interface AuditStats {

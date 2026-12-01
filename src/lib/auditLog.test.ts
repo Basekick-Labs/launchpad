@@ -3,12 +3,15 @@ import {
   compareEvents,
   eventTone,
   inputToIso,
+  isAfter,
   mergeNodePages,
   mergeStats,
   parseAuditEntries,
   parseAuditEntry,
   parseAuditStats,
   rangeBounds,
+  showTurnOnPanel,
+  CURSOR_SEEN_MAX,
   type AuditEvent,
   type NodePage,
 } from './auditLog';
@@ -89,11 +92,11 @@ describe('parseAuditEntries and parseAuditStats', () => {
   it('reads a page, Arc\'s null for no match, and refuses other shapes', () => {
     const p = parseAuditEntries({ success: true, data: [{ bogus: true }, raw({ id: 7 })], count: 2 }, 'a', 100);
     // The unusable row is skipped but still counted; without a time of its own, the first usable row bounds the page.
-    expect(p).toMatchObject({ positions: [1], received: 2, newest: '2026-11-13T10:00:00.123456789Z' });
+    expect(p).toMatchObject({ received: 2, newest: '2026-11-13T10:00:00.123456789Z' });
     expect(p?.entries.map((e) => e.id)).toEqual([7]);
     expect(parseAuditEntries({ data: [raw({ id: 2, timestamp: '2026-11-13T10:00:05Z', event_type: '' }), raw({ id: 1 })] }, 'a', 100)?.newest)
       .toBe('2026-11-13T10:00:05Z');
-    expect(parseAuditEntries({ success: true, data: null, count: 0 }, 'a', 100)).toEqual({ entries: [], positions: [], received: 0, newest: null });
+    expect(parseAuditEntries({ success: true, data: null, count: 0 }, 'a', 100)).toEqual({ entries: [], received: 0, newest: null });
     expect(parseAuditEntries({ success: true }, 'a', 100)).toBeNull();
     expect(parseAuditEntries({ data: [raw({ id: 1 }), raw({ id: 2 }), raw({ id: 3 })] }, 'a', 2)?.received).toBe(2);
   });
@@ -128,6 +131,15 @@ describe('ordering', () => {
     expect([plus, utc].sort(compareEvents).map((e) => e.id)).toEqual([1, 2]);
   });
 
+  it('tells which of two instants is later, below the millisecond and across offsets', () => {
+    expect(isAfter('2026-11-13T10:00:00.000000200Z', '2026-11-13T10:00:00.000000100Z')).toBe(true);
+    expect(isAfter('2026-11-13T10:00:00.000000100Z', '2026-11-13T10:00:00.000000200Z')).toBe(false);
+    expect(isAfter('2026-11-13T10:00:00Z', '2026-11-13T10:00:00.000Z')).toBe(false);
+    // 07:30-03:00 is 10:30Z: later, although it sorts first as text.
+    expect(isAfter('2026-11-13T07:30:00-03:00', '2026-11-13T10:00:00Z')).toBe(true);
+    expect(isAfter('2026-11-13T10:00:00Z', '2026-11-13T07:30:00-03:00')).toBe(false);
+  });
+
   it('breaks ties by node, then id, so the order is total', () => {
     const t = '2026-11-13T10:00:00Z';
     expect([ev('b', 1, t), ev('a', 1, t), ev('a', 2, t)].sort(compareEvents).map((e) => `${e.nodeId}${e.id}`)).toEqual(['a2', 'a1', 'b1']);
@@ -139,64 +151,98 @@ describe('mergeNodePages', () => {
   const page = (nodeId: string, seconds: number[], requested: number, from: NodePage['from'] = null): NodePage => ({
     nodeId,
     entries: seconds.map((s, i) => ev(nodeId, 100 - i, t(s))),
-    positions: seconds.map((_, i) => i),
     received: seconds.length,
     newest: seconds.length ? t(seconds[0]) : null,
     requested,
     from,
   });
 
-  it('interleaves nodes by time and says where each continues', () => {
+  it('interleaves nodes by time and continues each from the last event it showed', () => {
     const m = mergeNodePages([page('a', [50, 30, 10], 3), page('b', [40, 20, 5], 3)], 3);
     expect(m.events.map((e) => `${e.nodeId}@${e.timestamp.slice(17, 19)}`)).toEqual(['a@50', 'b@40', 'a@30']);
-    // Each node is frozen at its own newest event, so new events do not shift offsets.
-    expect(m.next).toEqual({ a: { until: t(50), offset: 2 }, b: { until: t(40), offset: 1 } });
+    // A keyset, not an offset: an event written meanwhile cannot shift it.
+    expect(m.next).toEqual({ a: { until: t(30), seen: [99] }, b: { until: t(40), seen: [100] } });
   });
 
-  it('continues from a cursor, keeping its boundary', () => {
-    const m = mergeNodePages([page('a', [10], 3, { until: t(50), offset: 2 })], 3);
+  it('marks a node done once a short page was all shown', () => {
+    const m = mergeNodePages([page('a', [10], 3, { until: t(50), seen: [7] })], 3);
     expect(m.events).toHaveLength(1);
-    // Fewer than asked for and all used: a is done.
     expect(m.next).toEqual({});
   });
 
   it('keeps a node that filled its page even when all of it was used', () => {
     const m = mergeNodePages([page('a', [50, 40], 2)], 5);
     expect(m.events).toHaveLength(2);
-    expect(m.next).toEqual({ a: { until: t(50), offset: 2 } });
+    expect(m.next).toEqual({ a: { until: t(40), seen: [99] } });
   });
 
-  it('counts rows it could not use where Arc counts them', () => {
-    // Arc returned 4 rows; the 2nd and 4th were unusable.
-    const p: NodePage = {
-      nodeId: 'a', entries: [ev('a', 9, t(50)), ev('a', 7, t(30))], positions: [0, 2], received: 4, newest: t(50), requested: 4, from: null,
-    };
-    // One shown: continue from the next usable row, Arc's 3rd.
-    expect(mergeNodePages([p], 1).next.a).toEqual({ until: t(50), offset: 2 });
-    // Both shown: all four rows were used, and the page was full.
-    expect(mergeNodePages([p], 5).next.a).toEqual({ until: t(50), offset: 4 });
-    // A short page whose usable rows were all shown is done, unusable rows or not.
-    expect(mergeNodePages([{ ...p, requested: 5 }], 5).next).toEqual({});
+  it('keeps the cursor of a node nothing was shown from', () => {
+    // b's events are all older than this page: it continues where it was, or from its newest row on the first page.
+    const from = { until: t(45), seen: [3] };
+    expect(mergeNodePages([page('a', [50, 49], 2), page('b', [20, 10], 2, from)], 2).next.b).toBe(from);
+    expect(mergeNodePages([page('a', [50, 49], 2), page('b', [20, 10], 2)], 2).next.b).toEqual({ until: t(20), seen: [] });
+  });
+
+  it('remembers every id shown at the cursor\'s instant, across pages', () => {
+    const same = t(30);
+    const tie = (ids: number[], requested: number, from: NodePage['from'] = null): NodePage =>
+      ({ nodeId: 'a', entries: ids.map((id) => ev('a', id, same)), received: ids.length + (from?.seen.length ?? 0), newest: same, requested, from });
+    // Three events at one instant, a page of two: the tie group spans pages.
+    const first = mergeNodePages([tie([5, 4, 3], 3)], 2);
+    expect(first.next.a).toEqual({ until: same, seen: [5, 4] });
+    // Arc returns all three again (until is inclusive); the server drops 5 and 4 before the merge.
+    const second = mergeNodePages([tie([3], 4, first.next.a)], 2);
+    expect(second.events.map((e) => e.id)).toEqual([3]);
+    expect(second.next).toEqual({});
+  });
+
+  it('stops a node whose full page held no row it could use, rather than ask again forever', () => {
+    const p: NodePage = { nodeId: 'a', entries: [], received: 2, newest: t(50), requested: 2, from: null };
+    expect(mergeNodePages([p], 2)).toMatchObject({ next: {}, stopped: ['a'] });
+  });
+
+  it('stops a node once the ids at one instant would overflow the cursor', () => {
+    const same = t(30);
+    const from = { until: same, seen: Array.from({ length: CURSOR_SEEN_MAX }, (_, i) => i + 1000) };
+    const p: NodePage = { nodeId: 'a', entries: [ev('a', 1, same), ev('a', 0, t(20))], received: CURSOR_SEEN_MAX + 2, newest: same, requested: CURSOR_SEEN_MAX + 2, from };
+    expect(mergeNodePages([p], 1)).toMatchObject({ next: {}, stopped: ['a'] });
+    expect(mergeNodePages([p], 2)).toMatchObject({ next: { a: { until: t(20), seen: [0] } }, stopped: [] });
   });
 
   it('keeps a node whose id spells an Object.prototype key', () => {
     const m = mergeNodePages([page('__proto__', [50, 40], 2)], 1);
     expect(Object.keys(m.next)).toEqual(['__proto__']);
-    expect(m.next['__proto__']).toEqual({ until: t(50), offset: 1 });
+    expect(m.next['__proto__']).toEqual({ until: t(50), seen: [100] });
   });
 
   it('drops nodes with nothing to read', () => {
-    expect(mergeNodePages([page('a', [], 3), page('b', [9], 3)], 3).next).toEqual({});
+    expect(mergeNodePages([page('a', [], 3), page('b', [9], 3)], 3)).toMatchObject({ next: {}, stopped: [] });
   });
 
   it('takes each node\'s entries in the order Arc returned them', () => {
-    // Same instant: the merge must not reorder a node's rows, or the offset
-    // it continues from would not match the rows shown.
     const same = '2026-11-13T10:00:00Z';
-    const p: NodePage = { nodeId: 'a', entries: [ev('a', 1, same), ev('a', 2, same)], positions: [0, 1], received: 2, newest: same, requested: 2, from: null };
+    const p: NodePage = { nodeId: 'a', entries: [ev('a', 1, same), ev('a', 2, same)], received: 2, newest: same, requested: 2, from: null };
     const m = mergeNodePages([p], 1);
     expect(m.events.map((e) => e.id)).toEqual([1]);
-    expect(m.next.a.offset).toBe(1);
+    expect(m.next.a).toEqual({ until: same, seen: [1] });
+  });
+});
+
+describe('showTurnOnPanel', () => {
+  const st = (state: 'on' | 'off' | 'refused' | 'unreachable') => ({ nodeId: 'n', source: null, state, issue: null });
+  it.each([
+    // [what, page nodes or null, node filter, capability, error, panel?]
+    ['before any answer, capability off', null, null, 'disabled', null, true],
+    ['before any answer, capability off, first load failed', null, null, 'disabled', 'boom', false],
+    ['before any answer, capability available', null, null, 'available', null, false],
+    ['every node off', ['off', 'off'], null, 'disabled', null, true],
+    ['every node off, a recheck failed', ['off', 'off'], null, 'disabled', 'boom', true],
+    ['endpoint off, another node on', ['off', 'on'], null, 'disabled', null, false],
+    ['node filter on a node that is off', ['off'], 'w2', 'available', null, false],
+    ['a node off, another unreachable', ['off', 'unreachable'], null, 'disabled', null, false],
+    ['no nodes answered', [], null, 'disabled', null, false],
+  ] as const)('%s', (_what, nodes, node, cap, err, want) => {
+    expect(showTurnOnPanel(nodes === null ? null : { nodes: nodes.map(st) }, node, cap, err)).toBe(want);
   });
 });
 
