@@ -377,6 +377,10 @@ describe('viewForRole', () => {
     const view = viewForRole(deriveCapabilities(probes({ health: { license: null } })), 'owner');
     expect(view.showEnterprise).toBe(true);
   });
+  it('passes the stale marker through, and adds none to a fresh answer', () => {
+    expect(viewForRole({ ...caps, stale: true }, 'admin').stale).toBe(true);
+    expect('stale' in viewForRole(caps, 'admin')).toBe(false);
+  });
 });
 
 describe('tierLabel', () => {

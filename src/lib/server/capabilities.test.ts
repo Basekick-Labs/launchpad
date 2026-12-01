@@ -268,3 +268,243 @@ describe('discoverCapabilities', () => {
     expect(caps.capabilities.tiering).toEqual({ state: 'unknown', reason: 'token_not_admin' });
   });
 });
+
+/**
+ * Stale-if-error for the /api/v1/cluster answer. Every test runs one Arc
+ * process (started an hour before the test) whose /health reports its uptime
+ * as the clock moves, and its cluster lists `audit_logging`, so a gated 404
+ * on audit is `disabled_in_config` only while a cluster answer is at hand.
+ */
+describe('discoverCapabilities: a failed cluster probe', () => {
+  let arcStart = 0;
+  const health = (license: Record<string, unknown> = { tier: 'enterprise', status: 'active', expires_at: '2031-01-07T19:20:56Z' }) =>
+    json(200, { status: 'ok', uptime_sec: (Date.now() - arcStart) / 1000, license });
+  const clusterOk = json(200, {
+    enabled: true, mode: 'cluster', local_node_id: 'n1', nodes: [{ id: 'n1', version: '27.01.1' }],
+    license: { valid: true, tier: 'enterprise', features: ['clustering', 'audit_logging'] },
+  });
+  /** Move the clock; /health keeps reporting the same process unless told otherwise. */
+  const tick = (ms: number) => {
+    vi.setSystemTime(Date.now() + ms);
+    routes['/health'] = health();
+  };
+  const clusterCalls = () => requests.filter((r) => r.path === '/api/v1/cluster').length;
+  const fail = () => {
+    routes['/api/v1/cluster'] = json(500, { error: 'boom' });
+  };
+  const recover = () => {
+    routes['/api/v1/cluster'] = clusterOk;
+  };
+  const good = { cluster: { state: 'available', reason: 'ok' }, audit_log: { state: 'disabled', reason: 'disabled_in_config' } };
+  const degraded = { cluster: { state: 'unknown', reason: 'error' }, audit_log: { state: 'unavailable', reason: 'not_enabled' } };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    arcStart = Date.now() - 3600_000;
+    routes['/health'] = health();
+    recover();
+  });
+
+  it('keeps the last good cluster answer for a forced refresh and the load after it, marked stale', async () => {
+    const t = seedInstance();
+    const first = await discoverCapabilities(t, opts);
+    expect(first.capabilities).toMatchObject(good);
+    expect('stale' in first).toBe(false);
+    tick(11_000);
+    fail();
+    const forced = await discoverCapabilities(t, { ...opts, force: true });
+    expect(forced.capabilities).toMatchObject(good);
+    expect(forced.stale).toBe(true);
+    expect(forced.version).toBe('27.01.1');
+    expect(await discoverCapabilities(t, opts)).toBe(forced);
+    expect(clusterCalls()).toBe(2);
+    // The object the first caller holds is not touched.
+    expect('stale' in first).toBe(false);
+    // A failed probe does not clear the stored version.
+    const row = getDb().prepare('SELECT detected_arc_version FROM instances WHERE id = ?').get(t.id) as { detected_arc_version: string };
+    expect(row.detected_arc_version).toBe('27.01.1');
+  });
+
+  it('shows the failure once it has lasted 60 s, does not re-arm, and recovers fresh', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    fail();
+    for (let i = 0; i < 4; i++) {
+      // First failure at 0 s, then 16, 32 and 48 s into the run of failures.
+      const caps = await discoverCapabilities(t, { ...opts, force: true });
+      expect(caps.capabilities).toMatchObject(good);
+      expect(caps.stale).toBe(true);
+      tick(16_000);
+    }
+    // 64 s after the first failure.
+    const late = await discoverCapabilities(t, { ...opts, force: true });
+    expect(late.capabilities).toMatchObject(degraded);
+    expect(late.stale).toBeUndefined();
+    tick(16_000);
+    expect((await discoverCapabilities(t, { ...opts, force: true })).capabilities).toMatchObject(degraded);
+    expect(clusterCalls()).toBe(7);
+    recover();
+    tick(16_000);
+    const back = await discoverCapabilities(t, { ...opts, force: true });
+    expect(back.capabilities).toMatchObject(good);
+    expect(back.stale).toBeUndefined();
+    // A new failure after a clean answer starts a new window.
+    tick(11_000);
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBe(true);
+  });
+
+  it('stops serving stale at the window edge without a new probe', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    fail();
+    await discoverCapabilities(t, { ...opts, force: true }); // first failure: t0
+    tick(50_000);
+    expect((await discoverCapabilities(t, opts)).stale).toBe(true); // t0+50 s, re-probed, cached until t0+65 s
+    tick(9_000);
+    expect((await discoverCapabilities(t, opts)).stale).toBe(true); // t0+59 s, cached
+    tick(2_000);
+    const calls = clusterCalls();
+    const after = await discoverCapabilities(t, opts); // t0+61 s, same cache entry
+    expect(after.capabilities).toMatchObject(degraded);
+    expect(clusterCalls()).toBe(calls);
+  });
+
+  it('does not use a cluster answer older than the success TTL plus the window', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(5 * 60_000 + 50_000);
+    fail();
+    expect((await discoverCapabilities(t, opts)).stale).toBe(true);
+
+    const u = seedInstance();
+    recover();
+    await discoverCapabilities(u, opts);
+    tick(6 * 60_000 + 1000);
+    fail();
+    expect((await discoverCapabilities(u, opts)).capabilities).toMatchObject(degraded);
+  });
+
+  it('never carries an answer over to a rotated token', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBe(true);
+    const rotated = await discoverCapabilities({ ...t, admin_token: 'rotated' }, opts);
+    expect(rotated.capabilities).toMatchObject(degraded);
+    expect(rotated.stale).toBeUndefined();
+  });
+
+  it('starts over after a run where Arc did not answer /health', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    routes['/health'] = json(503, {});
+    expect((await discoverCapabilities(t, { ...opts, force: true })).reachable).toBe(false);
+    tick(11_000);
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).capabilities).toMatchObject(degraded);
+  });
+
+  it('starts over when Arc restarted, or does not report its uptime', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    arcStart = Date.now() - 8000; // restarted 8 s ago
+    routes['/health'] = health();
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).capabilities).toMatchObject(degraded);
+
+    const u = seedInstance();
+    routes['/health'] = json(200, { status: 'ok', license: { tier: 'enterprise', status: 'active', expires_at: '2031-01-07T19:20:56Z' } });
+    recover();
+    await discoverCapabilities(u, opts);
+    tick(11_000);
+    routes['/health'] = json(200, { status: 'ok', license: { tier: 'enterprise', status: 'active', expires_at: '2031-01-07T19:20:56Z' } });
+    fail();
+    expect((await discoverCapabilities(u, { ...opts, force: true })).capabilities).toMatchObject(degraded);
+  });
+
+  it('only stands in for a transient failure: a 404 or a 403 starts over', async () => {
+    for (const answer of [json(404, { error: 'Cannot GET /api/v1/cluster' }), json(403, { error: 'Permission denied: admin required' })]) {
+      const t = seedInstance();
+      recover();
+      await discoverCapabilities(t, opts);
+      tick(11_000);
+      routes['/api/v1/cluster'] = answer;
+      expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBeUndefined();
+      tick(11_000);
+      fail(); // and a 500 right after does not bring the old answer back
+      expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBeUndefined();
+    }
+  });
+
+  it('a transport error stands in like a 5xx', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    routes['/api/v1/cluster'] = { status: 200, body: '{}', delayMs: 6000 }; // past PROBE_TIMEOUT_MS
+    const caps = await discoverCapabilities(t, { ...opts, force: true });
+    expect(caps.capabilities.cluster).toEqual({ state: 'available', reason: 'ok' });
+    expect(caps.stale).toBe(true);
+  }, 15_000);
+
+  it("keeps every other area fresh: the license, and a retention 503 stays unknown (#110)", async () => {
+    const t = seedInstance();
+    routes['/api/v1/retention'] = json(404, { error: 'Cannot GET /api/v1/retention' });
+    const first = await discoverCapabilities(t, opts);
+    expect(first.capabilities.retention).toEqual({ state: 'disabled', reason: 'turned_off' });
+    tick(11_000);
+    fail();
+    routes['/api/v1/retention'] = json(503, { error: 'retry in a few seconds' });
+    routes['/health'] = health({ tier: 'enterprise', status: 'expired', expires_at: '2020-01-01T00:00:00Z' });
+    const caps = await discoverCapabilities(t, { ...opts, force: true });
+    expect(caps.stale).toBe(true);
+    expect(caps.capabilities.cluster.state).toBe('available');
+    expect(caps.capabilities.retention).toEqual({ state: 'unknown', reason: 'error' });
+    expect(caps.license?.status).toBe('expired');
+  });
+
+  it('paces probes exactly as without a stand-in', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    fail();
+    // A forced refresh every 5 s and a plain load in between, for 90 s.
+    for (let s = 0; s < 90; s += 5) {
+      await discoverCapabilities(t, { ...opts, force: true });
+      await discoverCapabilities(t, opts);
+      tick(5000);
+    }
+    // Probes at 0, 10, 20, ... 80 s: one per forced refresh once 10 s have passed.
+    expect(clusterCalls()).toBe(1 + 9);
+
+    // Plain loads re-probe once the 15 s failure TTL has passed, stand-in or not.
+    const u = seedInstance();
+    recover();
+    await discoverCapabilities(u, opts);
+    tick(5 * 60_000 + 1000);
+    fail();
+    const before = clusterCalls();
+    for (let i = 0; i < 3; i++) {
+      expect((await discoverCapabilities(u, opts)).stale).toBe(true);
+      tick(16_000);
+    }
+    expect(clusterCalls()).toBe(before + 3);
+  });
+
+  it('starts over after a run where Arc rejected the token', async () => {
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    routes['/api/v1/auth/verify'] = json(401, { valid: false });
+    expect((await discoverCapabilities(t, { ...opts, force: true })).capabilities.cluster.reason).toBe('token_rejected');
+    tick(11_000);
+    routes['/api/v1/auth/verify'] = enterpriseRoutes()['/api/v1/auth/verify'];
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).capabilities).toMatchObject(degraded);
+  });
+});
