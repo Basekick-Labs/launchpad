@@ -9,7 +9,8 @@ import { getDb } from './db';
  * A fake Arc: each path answers from `routes`, and every request is recorded
  * so tests can assert what discovery sent.
  */
-type Route = { status: number; body: string; delayMs?: number };
+/** `destroy`: drop the connection without answering (a transport error). */
+type Route = { status: number; body: string; delayMs?: number; destroy?: boolean };
 let routes: Record<string, Route> = {};
 let requests: Array<{ path: string; method: string; auth: string | undefined }> = [];
 let server: http.Server;
@@ -53,7 +54,8 @@ beforeAll(async () => {
       res.writeHead(route.status, { 'content-type': 'application/json' });
       res.end(route.body);
     };
-    if (route.delayMs) setTimeout(send, route.delayMs);
+    if (route.destroy) req.socket.destroy();
+    else if (route.delayMs) setTimeout(send, route.delayMs);
     else send();
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -396,11 +398,16 @@ describe('discoverCapabilities: a failed cluster probe', () => {
     const rotated = await discoverCapabilities({ ...t, admin_token: 'rotated' }, opts);
     expect(rotated.capabilities).toMatchObject(degraded);
     expect(rotated.stale).toBeUndefined();
+    // The old connection keeps its own answer.
+    expect((await discoverCapabilities(t, opts)).stale).toBe(true);
   });
 
   it('starts over after a run where Arc did not answer /health', async () => {
     const t = seedInstance();
     await discoverCapabilities(t, opts);
+    tick(11_000);
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBe(true);
     tick(11_000);
     routes['/health'] = json(503, {});
     expect((await discoverCapabilities(t, { ...opts, force: true })).reachable).toBe(false);
@@ -446,11 +453,69 @@ describe('discoverCapabilities: a failed cluster probe', () => {
     const t = seedInstance();
     await discoverCapabilities(t, opts);
     tick(11_000);
-    routes['/api/v1/cluster'] = { status: 200, body: '{}', delayMs: 6000 }; // past PROBE_TIMEOUT_MS
+    routes['/api/v1/cluster'] = { status: 200, body: '{}', destroy: true };
     const caps = await discoverCapabilities(t, { ...opts, force: true });
     expect(caps.capabilities.cluster).toEqual({ state: 'available', reason: 'ok' });
     expect(caps.stale).toBe(true);
-  }, 15_000);
+  });
+
+  it('tells one Arc process from another by its start time', async () => {
+    // Up to 5 s of difference is measurement; more is another process.
+    for (const [shiftMs, stale] of [[4000, true], [-4000, true], [6000, undefined], [-6000, undefined]] as const) {
+      const t = seedInstance();
+      recover();
+      routes['/health'] = health();
+      await discoverCapabilities(t, opts);
+      tick(11_000);
+      arcStart += shiftMs;
+      routes['/health'] = health();
+      fail();
+      expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBe(stale);
+      arcStart -= shiftMs;
+    }
+  });
+
+  it('starts over when the answering process started after the last answer (a quick restart)', async () => {
+    arcStart = Date.now() - 2000; // up 2 s when the good answer arrives
+    routes['/health'] = health();
+    const t = seedInstance();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    arcStart = Date.now() - 9000; // restarted 2 s after that answer: starts only 4 s apart
+    routes['/health'] = health();
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBeUndefined();
+  });
+
+  it('does not trust an absurd uptime_sec', async () => {
+    const t = seedInstance();
+    routes['/health'] = json(200, { status: 'ok', uptime_sec: 1e20 });
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    routes['/health'] = json(200, { status: 'ok', uptime_sec: 1e20 });
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBeUndefined();
+  });
+
+  it('logs the failure with the stand-in, and once more when it ends', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const t = seedInstance();
+      await discoverCapabilities(t, opts);
+      tick(11_000);
+      fail();
+      for (let i = 0; i < 6; i++) {
+        await discoverCapabilities(t, { ...opts, force: true });
+        tick(16_000);
+      }
+      const flags = warn.mock.calls
+        .filter(([msg]) => msg === '[capabilities] discovery degraded')
+        .map(([, detail]) => (detail as { serving_last_cluster_answer: boolean }).serving_last_cluster_answer);
+      expect(flags).toEqual([true, false]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   it("keeps every other area fresh: the license, and a retention 503 stays unknown (#110)", async () => {
     const t = seedInstance();
@@ -499,6 +564,9 @@ describe('discoverCapabilities: a failed cluster probe', () => {
   it('starts over after a run where Arc rejected the token', async () => {
     const t = seedInstance();
     await discoverCapabilities(t, opts);
+    tick(11_000);
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBe(true);
     tick(11_000);
     routes['/api/v1/auth/verify'] = json(401, { valid: false });
     expect((await discoverCapabilities(t, { ...opts, force: true })).capabilities.cluster.reason).toBe('token_rejected');

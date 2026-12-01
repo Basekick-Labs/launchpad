@@ -70,20 +70,24 @@ const SWEEP_THRESHOLD = 256;
  * gave a parsed answer recently, discovery is derived again with that answer
  * standing in, so one failed request does not hide the Cluster tab or turn
  * gated areas into "not enabled" (they read the license feature list from
- * it). Everything else stays fresh: the license (from /health), the token
- * checks and every other probe, so a view never shows an older state of its
- * own area. Bounded twice: for this long after the first failure, and never
- * with an answer older than the success TTL plus this.
+ * it). Only what derives from that answer is older: the cluster state, the
+ * version, the feature list and the node role the schedulers report. The
+ * license (from /health), the token checks and every other probe stay fresh.
+ * Bounded twice: for this long after the first failure, and never with an
+ * answer older than the success TTL plus this.
  */
 const CLUSTER_STALE_IF_ERROR_MS = 60 * 1000;
 const CLUSTER_STALE_MAX_AGE_MS = SUCCESS_TTL_MS + CLUSTER_STALE_IF_ERROR_MS;
 /**
  * Two /health answers from one Arc process put its start this close together.
  * Arc has sent uptime_sec since its Go server. Without it, or when the
- * endpoint balances over several nodes with different start times, no answer
- * stands in: the safe direction.
+ * endpoint balances over nodes whose starts are further apart than this, no
+ * answer stands in: the safe direction. Nodes started within this of each
+ * other cannot be told apart.
  */
 const ARC_START_TOLERANCE_MS = 5000;
+/** Larger uptimes (over 300 years) are not trusted to tell processes apart. */
+const MAX_UPTIME_SEC = 1e10;
 
 const GATED = CAPABILITIES.flatMap((d) => (d.probePath ? [{ id: d.id, path: d.probePath }] : []));
 
@@ -211,7 +215,7 @@ async function runProbes(ctx: ProbeContext): Promise<ProbeResults> {
   const healthBody = asObject(parseJson(health.body));
   results.health = { license: parseHealthLicense(healthBody?.license) };
   const uptime = healthBody?.uptime_sec;
-  if (typeof uptime === 'number' && Number.isFinite(uptime) && uptime >= 0) ctx.arcStartedAt = healthAt - uptime * 1000;
+  if (typeof uptime === 'number' && uptime >= 0 && uptime < MAX_UPTIME_SEC) ctx.arcStartedAt = healthAt - uptime * 1000;
   if (!ctx.token) {
     // Arc registers /api/v1/auth/* only when auth is on, so a 404 means no
     // route needs a token and the rest can be probed without one. Anything
@@ -279,7 +283,8 @@ function persistVersion(t: DiscoveryTarget, results: ProbeResults, version: stri
  * cluster state to keep. Only a transient failure (transport error or 5xx)
  * from the same Arc process keeps the last answer; anything else (a parsed
  * answer, 401/403/404, a run that never reached the probe, a restart) starts
- * over.
+ * over, and so does the end of the window: nothing is kept that could stand
+ * in again before a parsed answer.
  */
 function clusterStandIn(
   prev: CacheEntry | undefined,
@@ -293,12 +298,17 @@ function clusterStandIn(
   const probe = results.clusterProbe;
   const transient = probe === null || (probe !== undefined && probe.status >= 500);
   const last = prev?.lastCluster ?? null;
+  // Same process: the starts agree, and the one answering now did not start
+  // after the last answer arrived (that would be a restart).
   const sameArc = !!last && last.arcStartedAt !== null && arcStartedAt !== null &&
-    Math.abs(arcStartedAt - last.arcStartedAt) <= ARC_START_TOLERANCE_MS;
-  if (!transient || !sameArc) return { lastCluster: null, failingSince: null, standIn: null };
+    Math.abs(arcStartedAt - last.arcStartedAt) <= ARC_START_TOLERANCE_MS &&
+    arcStartedAt <= last.fetchedAt;
+  const none = { lastCluster: null, failingSince: null, standIn: null };
+  if (!transient || !sameArc) return none;
   const failingSince = prev?.clusterFailingSince ?? fetchedAt;
   const until = Math.min(failingSince + CLUSTER_STALE_IF_ERROR_MS, last.fetchedAt + CLUSTER_STALE_MAX_AGE_MS);
-  return { lastCluster: last, failingSince, standIn: fetchedAt < until ? { info: last.info, until } : null };
+  if (fetchedAt >= until) return none;
+  return { lastCluster: last, failingSince, standIn: { info: last.info, until } };
 }
 
 function logOutcome(
