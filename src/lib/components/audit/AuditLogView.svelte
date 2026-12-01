@@ -3,6 +3,8 @@
   import { ClusterApiError, getAuditEvents, getAuditStats } from '$lib/cloudApi';
   import {
     AUDIT_RANGES,
+    canLoadOlder,
+    endOfListNote,
     eventTone,
     inputToIso,
     KNOWN_EVENT_TYPES,
@@ -140,7 +142,8 @@
   }
 
   async function loadMore() {
-    if (!applied || !next || loadingMore) return;
+    // Never during a reload: taking listAbort from it would leave its `loading` set.
+    if (!applied || !next || !canLoadOlder(next, loading, loadingMore)) return;
     const ctl = (listAbort = new AbortController());
     loadingMore = true;
     try {
@@ -460,11 +463,11 @@ include_reads = false</pre>
       <div class="mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>{formatCount(events.length)} event{events.length === 1 ? '' : 's'} shown, newest first</span>
         {#if next}
-          <Button variant="outline" size="sm" on:click={loadMore} disabled={loadingMore}>
+          <Button variant="outline" size="sm" on:click={loadMore} disabled={!canLoadOlder(next, loading, loadingMore)}>
             {loadingMore ? 'Loading…' : 'Load older events'}
           </Button>
         {:else if events.length}
-          <span>No older events{applied?.since ? ' in this window' : ''}.</span>
+          <span>{endOfListNote(missing.values(), !!applied?.since)}</span>
         {/if}
       </div>
       {#if moreError}<p class="mt-2 text-xs text-destructive" role="alert">Could not load older events: {moreError}.</p>{/if}

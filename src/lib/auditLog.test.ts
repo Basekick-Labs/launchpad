@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canLoadOlder,
   compareEvents,
+  endOfListNote,
   eventTone,
   inputToIso,
   isAfter,
@@ -243,6 +245,36 @@ describe('showTurnOnPanel', () => {
     ['no nodes answered', [], null, 'disabled', null, false],
   ] as const)('%s', (_what, nodes, node, cap, err, want) => {
     expect(showTurnOnPanel(nodes === null ? null : { nodes: nodes.map(st) }, node, cap, err)).toBe(want);
+  });
+});
+
+describe('canLoadOlder', () => {
+  it.each([
+    // [what, next, reload loading, older page loading, allowed?]
+    ['a cursor, nothing loading', 'c1', false, false, true],
+    ['no cursor', null, false, false, false],
+    ['an older page already loading', 'c1', false, true, false],
+    // A reload keeps the previous list and its cursor until it answers.
+    ['a reload loading, the previous cursor still shown', 'c1', true, false, false],
+  ] as const)('%s', (_what, next, loading, loadingMore, want) => {
+    expect(canLoadOlder(next, loading, loadingMore)).toBe(want);
+  });
+});
+
+describe('endOfListNote', () => {
+  // `missing` holds the nodes left out: state not 'on', or 'on' with an issue (stopped early).
+  const st = (state: 'on' | 'off' | 'refused' | 'unreachable') => ({ state });
+  it.each([
+    // [what, missing nodes, windowed, note]
+    ['every node done, a window', [], true, 'No older events in this window.'],
+    ['every node done, no window', [], false, 'No older events.'],
+    ['a node with audit logging off', [st('off')], true, 'No older events in this window.'],
+    ['a node not reachable (first page, or failed later in the walk)', [st('unreachable')], true, 'End of what can be listed in this window.'],
+    ['a node refused (license lapsed, token not admin)', [st('refused')], true, 'End of what can be listed in this window.'],
+    ['the only node stopped early', [st('on')], true, 'End of what can be listed in this window.'],
+    ['a node off and another not reachable', [st('off'), st('unreachable')], false, 'End of what can be listed.'],
+  ] as const)('%s', (_what, missing, windowed, want) => {
+    expect(endOfListNote(missing, windowed)).toBe(want);
   });
 });
 

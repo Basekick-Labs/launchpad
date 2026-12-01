@@ -431,6 +431,29 @@ export function showTurnOnPanel(page: Pick<AuditPage, 'nodes'> | null, nodeFilte
   return capabilityState === 'disabled' && error === null;
 }
 
+/**
+ * Whether "Load older events" may start. Not while a reload is loading: the
+ * reload replaces the list and its cursor, so an older page asked meanwhile
+ * would continue the previous filter's walk, and as the newest request it
+ * would leave the reload unable to finish.
+ */
+export function canLoadOlder(next: string | null, loading: boolean, loadingMore: boolean): boolean {
+  return next !== null && !loading && !loadingMore;
+}
+
+/**
+ * The line under the list once no node has a cursor left. It says there are
+ * no older events only when every node left out has audit logging off: a
+ * node that could not be read, on the first page or later in the walk (it
+ * leaves the cursor and is read again only on reload), or whose walk stopped
+ * early (see NodeCursor) may still have older events.
+ */
+export function endOfListNote(missing: Iterable<Pick<AuditNodeStatus, 'state'>>, windowed: boolean): string {
+  const within = windowed ? ' in this window' : '';
+  for (const n of missing) if (n.state !== 'off') return `End of what can be listed${within}.`;
+  return `No older events${within}.`;
+}
+
 export interface AuditStats {
   nodes: AuditNodeStatus[];
   byType: Array<{ eventType: string; count: number }>;
