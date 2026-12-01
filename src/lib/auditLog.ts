@@ -231,14 +231,20 @@ export const CURSOR_SEEN_MAX = 200;
  * one shown can still arrive between two page reads. Counted by OFFSET it
  * would shift the rows after it: one shown twice, another never. Instead the
  * next read asks for events up to the last one shown (Arc's `until` is
- * inclusive) and drops the ids already shown at that exact instant; Arc orders
- * by time only, so ties are settled here by id.
+ * inclusive) and drops the ids already shown at that exact instant: Arc orders
+ * by time only, and a filtered query can return ties in a different order.
  *
- * What this cannot do: an event that arrives late with a time older than the
- * newest event shown but newer than the last one shown is above the cursor,
- * so it appears on the next reload, not in the pages being walked. One older
- * than every event shown is below the cursor and is listed. A node that fails
- * during the walk is read again only on reload.
+ * What this cannot do: a late event is listed in the walk only while its node
+ * is still being read and the event is at or below that node's cursor (the
+ * last event shown from it, or where its read started if nothing of it was
+ * shown yet). Anything else, including a late event on a node whose walk is
+ * done, appears on the next reload, not in the pages being walked; listing it
+ * would mean re-reading every node on every page. A node that fails during
+ * the walk is read again only on reload.
+ *
+ * Within a node the rows keep Arc's order; the ids shown at the cursor's
+ * instant are tracked so they are dropped from the next read, whatever order
+ * Arc returns that instant in.
  *
  * Two improbable cases end a node's walk early instead of looping: a full
  * page of rows Launchpad cannot use, and more than CURSOR_SEEN_MAX events at
