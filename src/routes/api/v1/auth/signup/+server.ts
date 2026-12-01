@@ -129,22 +129,31 @@ export const POST: RequestHandler = async ({ request, cookies, getClientAddress 
     ).get() as { count: number }).count;
     const isFirstUser = count === 0;
 
-    const existing = db.prepare('SELECT id FROM users WHERE email = ? AND deleted_at IS NULL').get(email);
-    if (existing) {
-      return { ok: false, status: 409, error: 'An account with this email already exists.' };
-    }
-
     const invitation: SignupInvitation | null = pendingInviteToken
       ? findSignupInvitation(db, pendingInviteToken, email)
       : null;
 
+    // The invitation gate runs before the existing-email check, so a caller
+    // without a matching invitation gets the same 403 whether or not the email
+    // is registered.
     if (!isFirstUser && !invitation) {
+      // Keep the cookie when its invitation still exists (for example, a
+      // signup with a different email than the invited one), so the invitee
+      // can retry with the right address. Clear it only for an unknown token.
+      const tokenKnown = pendingInviteToken
+        ? db.prepare('SELECT 1 FROM org_invitations WHERE token = ?').get(pendingInviteToken) !== undefined
+        : false;
       return {
         ok: false,
         status: 403,
         error: 'Signups are by invitation only. Ask an administrator for an invite.',
-        clearPendingInvite: Boolean(pendingInviteToken),
+        clearPendingInvite: Boolean(pendingInviteToken) && !tokenKnown,
       };
+    }
+
+    const existing = db.prepare('SELECT id FROM users WHERE email = ? AND deleted_at IS NULL').get(email);
+    if (existing) {
+      return { ok: false, status: 409, error: 'An account with this email already exists.' };
     }
 
     const isOperator = isFirstUser ? 1 : 0;
