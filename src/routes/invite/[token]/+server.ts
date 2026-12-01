@@ -14,11 +14,13 @@ export const GET: RequestHandler = async ({ params, locals, cookies }) => {
   `).get(params.token) as any;
 
   if (!invitation) {
+    cookies.delete('arc_pending_invite', { path: '/' });
     throw redirect(302, '/login?error=invite_invalid');
   }
 
   if (new Date(invitation.expires_at) < new Date()) {
     db.prepare('DELETE FROM org_invitations WHERE id = ?').run(invitation.id);
+    cookies.delete('arc_pending_invite', { path: '/' });
     throw redirect(302, '/login?error=invite_expired');
   }
 
@@ -26,6 +28,7 @@ export const GET: RequestHandler = async ({ params, locals, cookies }) => {
   if (locals.user) {
     // Verify the logged-in user's email matches the invitation
     if (locals.user.email.toLowerCase() !== invitation.email.toLowerCase()) {
+      cookies.delete('arc_pending_invite', { path: '/' });
       throw redirect(302, `/login?error=invite_wrong_account`);
     }
 

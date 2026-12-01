@@ -9,6 +9,7 @@ import { getDb } from '$lib/server/db';
 import { hashPassword, createToken, sessionCookieOptions } from '$lib/server/auth';
 import { isRateLimited } from '$lib/server/ratelimit';
 import { isValidEmail } from '$lib/server/util';
+import { applySignupInvitation, findSignupInvitation, type SignupInvitation } from '$lib/server/inviteSignup';
 
 async function verifyCaptcha(token: string, ip: string): Promise<boolean> {
   const secret = env.TURNSTILE_SECRET_KEY;
@@ -117,8 +118,8 @@ export const POST: RequestHandler = async ({ request, cookies, getClientAddress 
   // concurrent first-user signups can't both mint an operator, and an invite
   // can't be redeemed twice.
   type Outcome =
-    | { ok: true; isInviteSignup: boolean }
-    | { ok: false; status: number; error: string };
+    | { ok: true; joinedOrganization?: string }
+    | { ok: false; status: number; error: string; clearPendingInvite?: boolean };
 
   const runSignup = db.transaction((): Outcome => {
     // Re-read the count INSIDE the transaction — this is the authoritative
@@ -128,35 +129,36 @@ export const POST: RequestHandler = async ({ request, cookies, getClientAddress 
     ).get() as { count: number }).count;
     const isFirstUser = count === 0;
 
-    let isInviteSignup = false;
-    let inviteGrantsOperator = false;
-    if (pendingInviteToken) {
-      const invitation = db.prepare(
-        "SELECT * FROM org_invitations WHERE token = ? AND expires_at > datetime('now')"
-      ).get(pendingInviteToken) as any;
-      if (invitation && invitation.email.toLowerCase() === email) {
-        isInviteSignup = true;
-        inviteGrantsOperator = invitation.grant_operator === 1;
-        db.prepare('DELETE FROM org_invitations WHERE token = ?').run(pendingInviteToken);
-      }
-    }
-
-    if (!isFirstUser && !isInviteSignup) {
-      return { ok: false, status: 403, error: 'Signups are by invitation only. Ask an administrator for an invite.' };
-    }
-
     const existing = db.prepare('SELECT id FROM users WHERE email = ? AND deleted_at IS NULL').get(email);
     if (existing) {
       return { ok: false, status: 409, error: 'An account with this email already exists.' };
     }
 
-    const isOperator = isFirstUser || inviteGrantsOperator ? 1 : 0;
+    const invitation: SignupInvitation | null = pendingInviteToken
+      ? findSignupInvitation(db, pendingInviteToken, email)
+      : null;
+
+    if (!isFirstUser && !invitation) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Signups are by invitation only. Ask an administrator for an invite.',
+        clearPendingInvite: Boolean(pendingInviteToken),
+      };
+    }
+
+    const isOperator = isFirstUser ? 1 : 0;
     db.prepare('INSERT INTO users (id, email, password_hash, first_name, last_name, email_verified, is_operator) VALUES (?, ?, ?, ?, ?, 1, ?)')
       .run(userId, email, passwordHash, fname, lname, isOperator);
     db.prepare('INSERT INTO organizations (id, name, owner_user_id) VALUES (?, ?, ?)').run(orgId, orgName, userId);
     db.prepare("INSERT INTO org_members (org_id, user_id, role) VALUES (?, ?, 'owner')").run(orgId, userId);
 
-    return { ok: true, isInviteSignup };
+    if (invitation) {
+      applySignupInvitation(db, userId, invitation);
+      return { ok: true, joinedOrganization: invitation.org_name };
+    }
+
+    return { ok: true };
   });
 
   let outcome: Outcome;
@@ -171,14 +173,18 @@ export const POST: RequestHandler = async ({ request, cookies, getClientAddress 
   }
 
   if (!outcome.ok) {
+    if (outcome.clearPendingInvite) cookies.delete('arc_pending_invite', { path: '/' });
     return json({ error: outcome.error }, { status: outcome.status });
   }
 
   // Auto-login the new account.
   const token = createToken({ userId, email, name: displayName });
   cookies.set('arc_session', token, sessionCookieOptions);
+  cookies.delete('arc_pending_invite', { path: '/' });
 
   return json({
-    redirectTo: outcome.isInviteSignup ? `/invite/${pendingInviteToken}` : '/dashboard',
+    redirectTo: outcome.joinedOrganization
+      ? `/dashboard?joined=${encodeURIComponent(outcome.joinedOrganization)}`
+      : '/dashboard',
   }, { status: 201 });
 };
