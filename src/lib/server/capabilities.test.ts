@@ -487,14 +487,80 @@ describe('discoverCapabilities: a failed cluster probe', () => {
     expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBeUndefined();
   });
 
-  it('does not trust an absurd uptime_sec', async () => {
+  it('does not trust an uptime_sec of 1e10 or more', async () => {
+    // One consistent process whose uptime reaches exactly 1e10 s on the
+    // failed run: only the bound refuses it.
+    const huge = (base: number) => json(200, { status: 'ok', uptime_sec: base + (Date.now() - arcStart) / 1000 });
     const t = seedInstance();
-    routes['/health'] = json(200, { status: 'ok', uptime_sec: 1e20 });
+    routes['/health'] = json(200, { status: 'ok', uptime_sec: 1e10 - 11 });
     await discoverCapabilities(t, opts);
     tick(11_000);
-    routes['/health'] = json(200, { status: 'ok', uptime_sec: 1e20 });
+    routes['/health'] = json(200, { status: 'ok', uptime_sec: 1e10 });
     fail();
     expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBeUndefined();
+
+    // Just under the bound, the same process stands in.
+    const u = seedInstance();
+    recover();
+    routes['/health'] = huge(1e10 - 1e6);
+    await discoverCapabilities(u, opts);
+    tick(11_000);
+    routes['/health'] = huge(1e10 - 1e6);
+    fail();
+    expect((await discoverCapabilities(u, { ...opts, force: true })).stale).toBe(true);
+  });
+
+  it('holds at the exact edges: 5 s apart is one process, the window ends at 60 s, 6 min is too old', async () => {
+    // Exactly 5000 ms between the two start estimates.
+    const t = seedInstance();
+    routes['/health'] = health();
+    await discoverCapabilities(t, opts);
+    tick(11_000);
+    arcStart += 5000;
+    routes['/health'] = health();
+    fail();
+    expect((await discoverCapabilities(t, { ...opts, force: true })).stale).toBe(true);
+    arcStart -= 5000;
+
+    // A read exactly at `until` (60 s after the first failed run) gets the degraded answer.
+    const u = seedInstance();
+    recover();
+    routes['/health'] = health();
+    await discoverCapabilities(u, opts);
+    tick(11_000);
+    fail();
+    expect((await discoverCapabilities(u, { ...opts, force: true })).stale).toBe(true); // failingSince
+    tick(50_000);
+    expect((await discoverCapabilities(u, opts)).stale).toBe(true); // re-probed at +50 s, cached until +65 s
+    tick(9_999);
+    expect((await discoverCapabilities(u, opts)).stale).toBe(true); // +59.999 s
+    tick(1);
+    expect((await discoverCapabilities(u, opts)).stale).toBeUndefined(); // +60 s exactly
+
+    // A cluster answer exactly 6 min old is not used.
+    const w = seedInstance();
+    recover();
+    routes['/health'] = health();
+    await discoverCapabilities(w, opts);
+    tick(6 * 60_000);
+    fail();
+    expect((await discoverCapabilities(w, opts)).stale).toBeUndefined();
+  });
+
+  it('takes the cluster role a running scheduler is judged by from the stand-in', async () => {
+    routes['/api/v1/cluster'] = clusterOk;
+    const body = JSON.parse(clusterOk.body);
+    const readerCluster = json(200, { ...body, local_role: 'reader' });
+    routes['/api/v1/schedulers'] = json(200, { cq_scheduler: { running: true, license_valid: true, job_count: 1 } });
+    routes['/api/v1/cluster'] = readerCluster;
+    const t = seedInstance();
+    const first = await discoverCapabilities(t, opts);
+    expect(first.capabilities.cq_scheduler).toMatchObject({ state: 'available', scheduler: { canRun: false, nodeRole: 'reader' } });
+    tick(11_000);
+    fail();
+    const caps = await discoverCapabilities(t, { ...opts, force: true });
+    expect(caps.stale).toBe(true);
+    expect(caps.capabilities.cq_scheduler).toMatchObject({ state: 'available', scheduler: { canRun: false, nodeRole: 'reader' } });
   });
 
   it('logs the failure with the stand-in, and once more when it ends', async () => {

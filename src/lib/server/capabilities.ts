@@ -70,12 +70,15 @@ const SWEEP_THRESHOLD = 256;
  * gave a parsed answer recently, discovery is derived again with that answer
  * standing in, so one failed request does not hide the Cluster tab or turn
  * gated areas into "not enabled" (they read the license feature list from
- * it). Only what derives from that answer is older: the cluster state, the
- * version, the feature list, the cluster role (reader/compactor) used to mark
- * a running scheduler as not running jobs on this node when Arc's scheduler
- * answer does not say, and whether a licensed feature counts as available
- * (the Enterprise section and one license notice). The license (from
- * /health), the token checks and every other probe stay fresh.
+ * it). Only what derives from that answer is older: the cluster state; the
+ * version; which 404 from tiering, query governance, query management and
+ * audit reads as disabled or unlicensed (the feature list); the cluster role
+ * (reader/compactor) used to mark a running scheduler as not running jobs on
+ * this node when Arc's scheduler answer does not say; and whether clustering
+ * counts as an available licensed feature, which decides the Enterprise
+ * section and the console's RBAC access check when no license is reported,
+ * and the expired-license notice. The license (from /health), the token
+ * checks and every other probe stay fresh.
  * Bounded twice: for this long after the first failure, and never with an
  * answer older than the success TTL plus this.
  */
@@ -84,9 +87,11 @@ const CLUSTER_STALE_MAX_AGE_MS = SUCCESS_TTL_MS + CLUSTER_STALE_IF_ERROR_MS;
 /**
  * Two /health answers from one Arc process put its start this close together.
  * Arc has sent uptime_sec since its Go server. Without it, or when the
- * endpoint balances over nodes whose starts are further apart than this, no
- * answer stands in: the safe direction. Nodes started within this of each
- * other cannot be told apart.
+ * process that answered /health started more than this apart from the one
+ * that answered it last time, no answer stands in. This only proves that the
+ * /health answerer did not restart: behind a load balancer, /health and
+ * /api/v1/cluster may come from different nodes, and nodes started within
+ * this of each other cannot be told apart.
  */
 const ARC_START_TOLERANCE_MS = 5000;
 /** Larger uptimes (over 300 years) are not trusted to tell processes apart. */
@@ -343,9 +348,9 @@ function logOutcome(
  * Discover what an instance supports. Cached per connection, and concurrent
  * callers share one probe set. A transient /api/v1/cluster failure is
  * answered from the last good cluster answer for a short while, marked
- * `stale` (see CLUSTER_STALE_IF_ERROR_MS). The shared promise is deliberately not tied
- * to any caller's request signal: one client disconnecting must not fail it
- * for the others. DISCOVERY_DEADLINE_MS bounds it instead.
+ * `stale` (see CLUSTER_STALE_IF_ERROR_MS). The shared promise is deliberately
+ * not tied to any caller's request signal: one client disconnecting must not
+ * fail it for the others. DISCOVERY_DEADLINE_MS bounds it instead.
  */
 export async function discoverCapabilities(
   t: DiscoveryTarget,
