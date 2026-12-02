@@ -202,6 +202,11 @@ export interface InstanceCapabilities {
   license: LicenseSummary | null;
   tokenIsAdmin: boolean | null;
   capabilities: Record<CapabilityId, CapabilityResult>;
+  /**
+   * The /api/v1/cluster probe failed just now and its last good answer stood
+   * in (src/lib/server/capabilities.ts). Absent on a fully fresh answer.
+   */
+  stale?: true;
 }
 
 const VERSION_RE = /^v?(\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]+)?)$/;
@@ -600,6 +605,8 @@ export interface CapabilitiesView {
   tier: string | null;
   notices: LicenseNotice[];
   capabilities: CapabilityView[];
+  /** See InstanceCapabilities.stale. */
+  stale?: true;
 }
 
 function anyLicensedAvailable(caps: InstanceCapabilities): boolean {
@@ -627,6 +634,7 @@ export function viewForRole(caps: InstanceCapabilities, role: string, now = Date
     tier: isAdmin ? caps.license?.tier ?? null : null,
     notices: isAdmin ? licenseNotices(caps, now) : [],
     capabilities,
+    ...(caps.stale ? { stale: true as const } : {}),
   };
 }
 

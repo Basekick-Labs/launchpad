@@ -18,6 +18,7 @@ import { getDb } from './db.js';
 import {
   CAPABILITIES,
   deriveCapabilities,
+  type ClusterInfo,
   parseClusterInfo,
   parseHealthLicense,
   parseSchedulers,
@@ -63,13 +64,62 @@ const FAILURE_TTL_MS = 15 * 1000;
 /** A forced refresh within this window returns the cached value. */
 const MIN_REFRESH_INTERVAL_MS = 10 * 1000;
 const SWEEP_THRESHOLD = 256;
+/**
+ * Stale-if-error for the /api/v1/cluster answer only. When that one probe
+ * fails transiently (a transport error or a 5xx) and the same Arc process
+ * gave a parsed answer recently, discovery is derived again with that answer
+ * standing in, so one failed request does not hide the Cluster tab or turn
+ * gated areas into "not enabled" (they read the license feature list from
+ * it). Only what derives from that answer is older: the cluster state; the
+ * version; which 404 from tiering, query governance, query management and
+ * audit reads as disabled or unlicensed (the feature list); the cluster role
+ * (reader/compactor) used to mark a running scheduler as not running jobs on
+ * this node when Arc's scheduler answer does not say; and whether clustering
+ * counts as an available licensed feature, which decides the Enterprise
+ * section and the console's RBAC access check when no license is reported,
+ * and the expired-license notice. The license (from /health), the token
+ * checks and every other probe stay fresh.
+ * Bounded twice: for this long after the first failure, and never with an
+ * answer older than the success TTL plus this.
+ */
+const CLUSTER_STALE_IF_ERROR_MS = 60 * 1000;
+const CLUSTER_STALE_MAX_AGE_MS = SUCCESS_TTL_MS + CLUSTER_STALE_IF_ERROR_MS;
+/**
+ * Two /health answers from one Arc process put its start this close together.
+ * Arc has sent uptime_sec since its Go server. Without it, or when the
+ * process that answered /health started more than this apart from the one
+ * that answered it last time, no answer stands in. This only proves that the
+ * /health answerer did not restart: behind a load balancer, /health and
+ * /api/v1/cluster may come from different nodes, and nodes started within
+ * this of each other cannot be told apart.
+ */
+const ARC_START_TOLERANCE_MS = 5000;
+/** Larger uptimes (over 300 years) are not trusted to tell processes apart. */
+const MAX_UPTIME_SEC = 1e10;
 
 const GATED = CAPABILITIES.flatMap((d) => (d.probePath ? [{ id: d.id, path: d.probePath }] : []));
 
+/** The last parsed /api/v1/cluster answer, and the Arc process that gave it. */
+interface LastCluster {
+  info: ClusterInfo;
+  fetchedAt: number;
+  arcStartedAt: number | null;
+}
+
 interface CacheEntry {
+  /** The answer from the last probe set, exactly as derived. */
   value: InstanceCapabilities;
   fetchedAt: number;
   expiresAt: number;
+  /** `value` with the last good cluster answer standing in, served before `until`. */
+  stale: { value: InstanceCapabilities; until: number } | null;
+  lastCluster: LastCluster | null;
+  /** When the current run of transient /api/v1/cluster failures started. */
+  clusterFailingSince: number | null;
+}
+
+function served(entry: CacheEntry, now: number): InstanceCapabilities {
+  return entry.stale && now < entry.stale.until ? entry.stale.value : entry.value;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -111,6 +161,8 @@ interface ProbeContext {
   signal: AbortSignal;
   /** First transport error per path, for the operator log line. */
   errors: Record<string, string>;
+  /** When the Arc process that answered /health started, from its uptime_sec. */
+  arcStartedAt: number | null;
 }
 
 async function probe(
@@ -158,12 +210,20 @@ async function runProbes(ctx: ProbeContext): Promise<ProbeResults> {
 
   // Round 1: /health and the token check. Arc serves /api/v1/auth/verify
   // publicly, so it costs no auth-failure count, with or without a token.
+  // Stamped when /health answers, not after verify: uptime_sec is as of then.
+  let healthAt = 0;
   const [health, verify] = await Promise.all([
-    probe(ctx, '/health', { maxResponseBytes: HEALTH_MAX_BYTES }),
+    probe(ctx, '/health', { maxResponseBytes: HEALTH_MAX_BYTES }).then((o) => {
+      healthAt = Date.now();
+      return o;
+    }),
     probe(ctx, '/api/v1/auth/verify', { maxResponseBytes: HEALTH_MAX_BYTES }),
   ]);
   if (!is2xx(health)) return results;
-  results.health = { license: parseHealthLicense(asObject(parseJson(health.body))?.license) };
+  const healthBody = asObject(parseJson(health.body));
+  results.health = { license: parseHealthLicense(healthBody?.license) };
+  const uptime = healthBody?.uptime_sec;
+  if (typeof uptime === 'number' && uptime >= 0 && uptime < MAX_UPTIME_SEC) ctx.arcStartedAt = healthAt - uptime * 1000;
   if (!ctx.token) {
     // Arc registers /api/v1/auth/* only when auth is on, so a 404 means no
     // route needs a token and the rest can be probed without one. Anything
@@ -226,11 +286,51 @@ function persistVersion(t: DiscoveryTarget, results: ProbeResults, version: stri
     .run(version, t.id, t.endpoint_url, version);
 }
 
-function logOutcome(key: string, t: DiscoveryTarget, value: InstanceCapabilities, errors: Record<string, string>, ms: number): void {
+/**
+ * The cluster answer to stand in for a failed /api/v1/cluster probe, and the
+ * cluster state to keep. Only a transient failure (transport error or 5xx)
+ * from the same Arc process keeps the last answer; anything else (a parsed
+ * answer, 401/403/404, a run that never reached the probe, a restart) starts
+ * over, and so does the end of the window: nothing is kept that could stand
+ * in again before a parsed answer.
+ */
+function clusterStandIn(
+  prev: CacheEntry | undefined,
+  results: ProbeResults,
+  arcStartedAt: number | null,
+  fetchedAt: number,
+): { lastCluster: LastCluster | null; failingSince: number | null; standIn: { info: ClusterInfo; until: number } | null } {
+  if (results.cluster) {
+    return { lastCluster: { info: results.cluster, fetchedAt, arcStartedAt }, failingSince: null, standIn: null };
+  }
+  const probe = results.clusterProbe;
+  const transient = probe === null || (probe !== undefined && probe.status >= 500);
+  const last = prev?.lastCluster ?? null;
+  // Same process: the starts agree, and the one answering now did not start
+  // after the last answer arrived (that would be a restart).
+  const sameArc = !!last && last.arcStartedAt !== null && arcStartedAt !== null &&
+    Math.abs(arcStartedAt - last.arcStartedAt) <= ARC_START_TOLERANCE_MS &&
+    arcStartedAt <= last.fetchedAt;
+  const none = { lastCluster: null, failingSince: null, standIn: null };
+  if (!transient || !sameArc) return none;
+  const failingSince = prev?.clusterFailingSince ?? fetchedAt;
+  const until = Math.min(failingSince + CLUSTER_STALE_IF_ERROR_MS, last.fetchedAt + CLUSTER_STALE_MAX_AGE_MS);
+  if (fetchedAt >= until) return none;
+  return { lastCluster: last, failingSince, standIn: { info: last.info, until } };
+}
+
+function logOutcome(
+  key: string,
+  t: DiscoveryTarget,
+  value: InstanceCapabilities,
+  servingLastCluster: boolean,
+  errors: Record<string, string>,
+  ms: number,
+): void {
   const failed = Object.entries(value.capabilities)
     .filter(([, c]) => c.state === 'unknown')
     .map(([id, c]) => `${id}:${c.reason}`);
-  const summary = `${value.reachable}|${failed.join(',')}`;
+  const summary = `${value.reachable}|${failed.join(',')}|${servingLastCluster}`;
   if (lastLogged.get(key) === summary) return;
   lastLogged.set(key, summary);
   if (value.reachable && failed.length === 0) return; // recovered or healthy: nothing to report
@@ -238,6 +338,7 @@ function logOutcome(key: string, t: DiscoveryTarget, value: InstanceCapabilities
     instance_id: t.id,
     reachable: value.reachable,
     unknown: failed,
+    serving_last_cluster_answer: servingLastCluster,
     errors,
     duration_ms: ms,
   });
@@ -245,9 +346,11 @@ function logOutcome(key: string, t: DiscoveryTarget, value: InstanceCapabilities
 
 /**
  * Discover what an instance supports. Cached per connection, and concurrent
- * callers share one probe set. The shared promise is deliberately not tied
- * to any caller's request signal: one client disconnecting must not fail it
- * for the others. DISCOVERY_DEADLINE_MS bounds it instead.
+ * callers share one probe set. A transient /api/v1/cluster failure is
+ * answered from the last good cluster answer for a short while, marked
+ * `stale` (see CLUSTER_STALE_IF_ERROR_MS). The shared promise is deliberately
+ * not tied to any caller's request signal: one client disconnecting must not
+ * fail it for the others. DISCOVERY_DEADLINE_MS bounds it instead.
  */
 export async function discoverCapabilities(
   t: DiscoveryTarget,
@@ -257,7 +360,7 @@ export async function discoverCapabilities(
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && (opts.force ? now - hit.fetchedAt < MIN_REFRESH_INTERVAL_MS : hit.expiresAt > now)) {
-    return hit.value;
+    return served(hit, now);
   }
 
   const pending = inFlight.get(key);
@@ -271,15 +374,32 @@ export async function discoverCapabilities(
       allowPrivate: opts.allowPrivate,
       signal: AbortSignal.timeout(DISCOVERY_DEADLINE_MS),
       errors: {},
+      arcStartedAt: null,
     };
     try {
       const results = await runProbes(ctx);
       const value = deriveCapabilities(results);
       const fetchedAt = Date.now();
-      cache.set(key, { value, fetchedAt, expiresAt: fetchedAt + (isDegraded(value) ? FAILURE_TTL_MS : SUCCESS_TTL_MS) });
+      const { lastCluster, failingSince, standIn } = clusterStandIn(cache.get(key), results, ctx.arcStartedAt, fetchedAt);
+      const stale = standIn
+        ? { value: { ...deriveCapabilities({ ...results, cluster: standIn.info }), stale: true as const }, until: standIn.until }
+        : null;
+      // `value` is degraded whenever there is a stand-in, so the failure TTL
+      // and the refresh floor pace re-probing exactly as without one.
+      const entry: CacheEntry = {
+        value,
+        fetchedAt,
+        expiresAt: fetchedAt + (isDegraded(value) ? FAILURE_TTL_MS : SUCCESS_TTL_MS),
+        stale,
+        lastCluster,
+        clusterFailingSince: failingSince,
+      };
+      cache.set(key, entry);
       sweep(fetchedAt);
-      logOutcome(key, t, value, ctx.errors, fetchedAt - started);
+      logOutcome(key, t, value, stale !== null, ctx.errors, fetchedAt - started);
       try {
+        // The probed results, never the stand-in: nothing is written when the
+        // cluster probe failed.
         persistVersion(t, results, value.version);
       } catch (err) {
         // The value is cached and correct; a locked DB must not fail callers.
@@ -288,7 +408,7 @@ export async function discoverCapabilities(
           error: err instanceof Error ? err.message : String(err),
         });
       }
-      return value;
+      return served(entry, fetchedAt);
     } finally {
       inFlight.delete(key);
     }
