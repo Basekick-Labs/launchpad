@@ -395,28 +395,77 @@ describe('logout revokes the session server-side', () => {
 describe('email verification', () => {
   const ORIGIN = 'http://launchpad.internal:3000';
 
-  // MFA setup/disable, password reset, suspension and logout bump token_version.
-  // A verification link issues its session with token_version 0, so for such a
-  // user it must not yield a usable session: it would bypass MFA and outlive
-  // the revocation.
-  it('does not give a usable session to an MFA user whose token_version moved on', async () => {
+  // A verification link issues its session at token_version 0 (never the
+  // user's current version: that would let it stand in for MFA and outlive a
+  // revocation). For a user whose version moved on, such a session would be
+  // rejected, so the link must set no session at all rather than overwrite a
+  // valid one.
+  async function setup(tokenVersion: number, mfa = false) {
     const d = await deployment(ORIGIN);
     const verify = (await import('../../routes/auth/verify/+server')).GET;
     const { hashToken } = await import('./email');
-    addUser(d, 'user-1', 'user@example.test', 1);
-    d.db.prepare("UPDATE users SET mfa_secret = 'secret', mfa_enabled_at = datetime('now') WHERE id = 'user-1'").run();
+    const user = addUser(d, 'user-1', 'user@example.test', tokenVersion);
+    d.db.prepare('UPDATE users SET email_verified = 0 WHERE id = ?').run(user.id);
+    if (mfa) d.db.prepare("UPDATE users SET mfa_secret = 'secret', mfa_enabled_at = datetime('now') WHERE id = ?").run(user.id);
     d.db.prepare('INSERT INTO email_verification_tokens (token, user_id, expires_at) VALUES (?, ?, ?)')
-      .run(hashToken('verify-me'), 'user-1', new Date(Date.now() + 3_600_000).toISOString());
+      .run(hashToken('verify-me'), user.id, new Date(Date.now() + 3_600_000).toISOString());
+    const sessionUser = async (token: string) => {
+      const b = browserAt(ORIGIN, { arc_session: token });
+      const url = new URL('/dashboard', ORIGIN);
+      const event: any = { cookies: b, url, request: new Request(url), locals: {} };
+      await d.handle({ event, resolve: async () => new Response('ok') } as any);
+      return event.locals.user as { id: string } | null;
+    };
+    const run = (b: Browser, locals: { user: unknown }) =>
+      redirectOf(() => verify({ url: new URL('/auth/verify?token=verify-me', ORIGIN), cookies: b, locals } as any));
+    const verified = () =>
+      (d.db.prepare('SELECT email_verified FROM users WHERE id = ?').get(user.id) as { email_verified: number }).email_verified;
+    return { d, user, sessionUser, run, verified };
+  }
+
+  it('keeps the current session of a signed-in user whose token_version moved on', async () => {
+    const { d, user, sessionUser, run, verified } = await setup(2);
+    const current = d.auth.createToken({ userId: user.id, email: user.email, name: 'Test' }, 2);
+    const locals = { user: await sessionUser(current) };
+    expect(locals.user).toMatchObject({ id: user.id });
+    const b = browserAt(ORIGIN, { arc_session: current });
+    expect(await run(b, locals)).toBe('/dashboard');
+    expect(setsOf(b, 'arc_session')).toEqual([]);
+    expect(b.jar.get('arc_session')).toBe(current);
+    expect(await sessionUser(current)).toMatchObject({ id: user.id });
+    expect(verified()).toBe(1);
+  });
+
+  it('sends a signed-out user whose token_version moved on to /login, with no session', async () => {
+    const { run, verified } = await setup(1);
     const b = browserAt(ORIGIN);
-    const url = new URL('/auth/verify?token=verify-me', ORIGIN);
-    expect(await redirectOf(() => verify({ url, cookies: b } as any))).toBe('/dashboard');
+    expect(await run(b, { user: null })).toBe('/login');
+    expect(setsOf(b, 'arc_session')).toEqual([]);
+    expect(verified()).toBe(1);
+  });
+
+  it('keeps the pending-invite redirect for a user whose token_version moved on', async () => {
+    const { run } = await setup(1);
+    const pending = 'f'.repeat(64);
+    const b = browserAt(ORIGIN, { arc_pending_invite: pending });
+    expect(await run(b, { user: null })).toBe(`/invite/${pending}`);
+    expect(setsOf(b, 'arc_session')).toEqual([]);
+  });
+
+  it('gives an MFA user (token_version >= 1) no session', async () => {
+    const { run } = await setup(1, true);
+    const b = browserAt(ORIGIN);
+    expect(await run(b, { user: null })).toBe('/login');
+    expect(setsOf(b, 'arc_session')).toEqual([]);
+    expect(b.jar.has('arc_session')).toBe(false);
+  });
+
+  it('issues a session at token_version 0 to a user still at 0, as before', async () => {
+    const { user, sessionUser, run } = await setup(0);
+    const b = browserAt(ORIGIN);
+    expect(await run(b, { user: null })).toBe('/dashboard');
     const session = b.jar.get('arc_session');
     expect(session).toBeTruthy();
-
-    const hb = browserAt(ORIGIN, { arc_session: session! });
-    const dashboard = new URL('/dashboard', ORIGIN);
-    const event: any = { cookies: hb, url: dashboard, request: new Request(dashboard), locals: {} };
-    await d.handle({ event, resolve: async () => new Response('ok') } as any);
-    expect(event.locals.user).toBeNull();
+    expect(await sessionUser(session!)).toMatchObject({ id: user.id });
   });
 });
