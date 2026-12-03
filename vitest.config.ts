@@ -1,14 +1,15 @@
 import { defineConfig } from 'vitest/config';
 import { resolve } from 'node:path';
 
-// Deliberately does NOT use the sveltekit() plugin. These tests cover pure
+// Deliberately does NOT use the sveltekit() plugin. Most tests cover pure
 // logic — parsers, classifiers, SQL builders — and pulling in SvelteKit would
 // require a full `svelte-kit sync` before every run for no benefit.
 //
-// The trade-off is that `$env/*` and `$app/*` do not resolve here, so modules
-// importing them (for example src/lib/server/arcConnection.ts, which imports
-// $env/dynamic/private) cannot be unit tested. Exercise those through the
-// running app instead.
+// The trade-off is that `$env/*` and `$app/*` do not resolve here. A test that
+// imports a module using them (for example src/lib/server/arcConnection.ts,
+// which imports $env/dynamic/private) has to vi.mock() them first;
+// src/lib/server/inviteSignupRoutes.test.ts calls route handlers that way.
+// Changed pages and routes still need a run through the app.
 export default defineConfig({
   resolve: {
     // Mirrors the aliases in tsconfig/svelte.config.js so tests import modules

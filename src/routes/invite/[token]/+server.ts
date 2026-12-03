@@ -1,7 +1,18 @@
-import { redirect } from '@sveltejs/kit';
+import { redirect, type Cookies } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { deploymentIsHttps } from '$lib/server/auth';
 import { getDb } from '$lib/server/db';
+
+// Clear the pending-invite cookie when it holds this link's token, so a dead
+// link does not discard another invitation the browser is still holding. Also
+// clear a value that cannot be an invitation token (64 hex characters): it can
+// never match a link, and would leave the redirect stuck.
+function clearPendingInviteFor(cookies: Cookies, token: string): void {
+  const pending = cookies.get('arc_pending_invite');
+  if (pending !== undefined && (pending === token || !/^[0-9a-f]{64}$/.test(pending))) {
+    cookies.delete('arc_pending_invite', { path: '/' });
+  }
+}
 
 export const GET: RequestHandler = async ({ params, locals, cookies }) => {
   const db = getDb();
@@ -14,17 +25,21 @@ export const GET: RequestHandler = async ({ params, locals, cookies }) => {
   `).get(params.token) as any;
 
   if (!invitation) {
+    clearPendingInviteFor(cookies, params.token);
     throw redirect(302, '/login?error=invite_invalid');
   }
 
   if (new Date(invitation.expires_at) < new Date()) {
     db.prepare('DELETE FROM org_invitations WHERE id = ?').run(invitation.id);
+    clearPendingInviteFor(cookies, params.token);
     throw redirect(302, '/login?error=invite_expired');
   }
 
   // User is logged in — accept the invite directly
   if (locals.user) {
-    // Verify the logged-in user's email matches the invitation
+    // Verify the logged-in user's email matches the invitation. Keep the
+    // pending-invite cookie: the login page asks the user to sign in with the
+    // invited account, and that login accepts it via this cookie.
     if (locals.user.email.toLowerCase() !== invitation.email.toLowerCase()) {
       throw redirect(302, `/login?error=invite_wrong_account`);
     }
