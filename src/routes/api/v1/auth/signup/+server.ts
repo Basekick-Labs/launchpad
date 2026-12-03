@@ -6,7 +6,7 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { env } from '$env/dynamic/private';
 import { getDb } from '$lib/server/db';
-import { hashPassword, createToken, sessionCookieOptions } from '$lib/server/auth';
+import { hashPassword, createToken, sessionCookieOptions, clearCookie } from '$lib/server/auth';
 import { isRateLimited } from '$lib/server/ratelimit';
 import { isValidEmail } from '$lib/server/util';
 import { applySignupInvitation, findSignupInvitation, type SignupInvitation } from '$lib/server/inviteSignup';
@@ -182,14 +182,14 @@ export const POST: RequestHandler = async ({ request, cookies, getClientAddress 
   }
 
   if (!outcome.ok) {
-    if (outcome.clearPendingInvite) cookies.delete('arc_pending_invite', { path: '/' });
+    if (outcome.clearPendingInvite) clearCookie(cookies, 'arc_pending_invite');
     return json({ error: outcome.error }, { status: outcome.status });
   }
 
   // Auto-login the new account.
   const token = createToken({ userId, email, name: displayName });
   cookies.set('arc_session', token, sessionCookieOptions);
-  cookies.delete('arc_pending_invite', { path: '/' });
+  clearCookie(cookies, 'arc_pending_invite');
 
   return json({
     redirectTo: outcome.joinedOrganization
