@@ -39,7 +39,7 @@ export const GET: RequestHandler = async ({ url, cookies }) => {
 
   // Set session cookie
   const displayName = [user.first_name, user.last_name].filter(Boolean).join(' ');
-  const sessionToken = createToken({ userId: user.id, email: user.email, name: displayName }, user.token_version ?? 0);
+  const sessionToken = createToken({ userId: user.id, email: user.email, name: displayName });
   cookies.set('arc_session', sessionToken, sessionCookieOptions);
 
   // Check for pending invite — redirect to accept it instead of dashboard

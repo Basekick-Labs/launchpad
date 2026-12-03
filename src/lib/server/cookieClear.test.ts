@@ -137,7 +137,7 @@ afterEach(() => {
 
 const DEPLOYMENTS = [
   // The case that was broken: plain HTTP on a name other than localhost.
-  { name: 'plain HTTP (LAUNCHPAD_BASE_URL=http://omarchy:3000)', baseUrl: 'http://omarchy:3000', origin: 'http://omarchy:3000', secure: false },
+  { name: 'plain HTTP (LAUNCHPAD_BASE_URL=http://launchpad.internal:3000)', baseUrl: 'http://launchpad.internal:3000', origin: 'http://launchpad.internal:3000', secure: false },
   { name: 'HTTPS (LAUNCHPAD_BASE_URL=https://launchpad.example)', baseUrl: 'https://launchpad.example', origin: 'https://launchpad.example', secure: true },
   // Unset in production means "assume HTTPS"; served over https it must keep Secure.
   { name: 'LAUNCHPAD_BASE_URL unset, served over https', baseUrl: undefined, origin: 'https://launchpad.example', secure: true },
@@ -278,7 +278,7 @@ describe('cookie clears go through clearCookie', () => {
 });
 
 describe('logout revokes the session server-side', () => {
-  const ORIGIN = 'http://omarchy:3000';
+  const ORIGIN = 'http://launchpad.internal:3000';
 
   // Runs the session hook for a request carrying this token; returns the user it resolved.
   async function sessionUser(d: Deployment, token: string) {
@@ -296,12 +296,21 @@ describe('logout revokes the session server-side', () => {
     return { user, token };
   }
 
-  async function logoutWith(d: Deployment, token: string, origin: string | null) {
-    const locals = { user: await sessionUser(d, token) };
-    const url = new URL('/api/v1/auth/logout', ORIGIN);
+  // POST /api/v1/auth/logout. `serverOrigin` is what SvelteKit sees as url.origin
+  // (adapter-node derives it from ORIGIN, or defaults the protocol to https).
+  async function logoutWith(
+    d: Deployment,
+    token: string | null,
+    origin: string | null,
+    serverOrigin = ORIGIN,
+    browserOrigin = ORIGIN,
+  ) {
+    const locals = { user: token === null ? null : await sessionUser(d, token) };
+    const url = new URL('/api/v1/auth/logout', serverOrigin);
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (origin !== null) headers.origin = origin;
-    const b = browserAt(ORIGIN, { arc_session: token });
+    const b = browserAt(browserOrigin, token === null ? {} : { arc_session: token });
+    if (token === null) b.jar.set('arc_session', 'stale-value');
     const res = await d.logout({ cookies: b, locals, request: new Request(url, { method: 'POST', headers }), url } as any);
     expect(res.status).toBe(200);
     expect(b.jar.has('arc_session')).toBe(false);
@@ -329,18 +338,85 @@ describe('logout revokes the session server-side', () => {
     expect(await sessionUser(d, token)).toMatchObject({ id: user.id });
   });
 
-  it('email verification issues a session that is valid for a user whose token_version moved on', async () => {
+  it('accepts the LAUNCHPAD_BASE_URL origin when url.origin differs (adapter-node without ORIGIN defaults to https)', async () => {
+    const d = await deployment(ORIGIN);
+    const { user, token } = await signedIn(d);
+    await logoutWith(d, token, ORIGIN, 'https://launchpad.internal:3000');
+    expect(tokenVersion(d, user.id)).toBe(1);
+  });
+
+  it('an invalid LAUNCHPAD_BASE_URL is ignored: only url.origin matches', async () => {
+    // Invalid falls back to the production default (HTTPS), so serve over https.
+    const HTTPS = 'https://launchpad.example';
+    const d = await deployment('not a url');
+    const { user, token } = await signedIn(d);
+    await logoutWith(d, token, 'not a url', HTTPS, HTTPS);
+    expect(tokenVersion(d, user.id)).toBe(0);
+    await logoutWith(d, token, HTTPS, HTTPS, HTTPS);
+    expect(tokenVersion(d, user.id)).toBe(1);
+  });
+
+  it('a logged-out same-origin logout clears the cookie and writes nothing', async () => {
+    const d = await deployment(ORIGIN);
+    const prepare = vi.spyOn(d.db, 'prepare');
+    await logoutWith(d, null, ORIGIN);
+    expect(prepare.mock.calls.filter(([sql]) => /UPDATE/i.test(String(sql)))).toEqual([]);
+    prepare.mockRestore();
+  });
+
+  it('a failed revocation is logged, and the logout still clears the cookie', async () => {
+    const d = await deployment(ORIGIN);
+    const { user, token } = await signedIn(d);
+    const locals = { user: await sessionUser(d, token) };
+    const prepare = vi.spyOn(d.db, 'prepare').mockImplementation(() => {
+      throw new Error('database is locked');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const url = new URL('/api/v1/auth/logout', ORIGIN);
+      const b = browserAt(ORIGIN, { arc_session: token });
+      const res = await d.logout({
+        cookies: b,
+        locals,
+        request: new Request(url, { method: 'POST', headers: { origin: ORIGIN } }),
+        url,
+      } as any);
+      expect(res.status).toBe(200);
+      expect(b.jar.has('arc_session')).toBe(false);
+      expect(logged).toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+      logged.mockRestore();
+    }
+    expect(tokenVersion(d, user.id)).toBe(0);
+  });
+});
+
+describe('email verification', () => {
+  const ORIGIN = 'http://launchpad.internal:3000';
+
+  // MFA setup/disable, password reset, suspension and logout bump token_version.
+  // A verification link issues its session with token_version 0, so for such a
+  // user it must not yield a usable session: it would bypass MFA and outlive
+  // the revocation.
+  it('does not give a usable session to an MFA user whose token_version moved on', async () => {
     const d = await deployment(ORIGIN);
     const verify = (await import('../../routes/auth/verify/+server')).GET;
     const { hashToken } = await import('./email');
-    const user = addUser(d, 'user-1', 'user@example.test', 2);
-    d.db.prepare("INSERT INTO email_verification_tokens (token, user_id, expires_at) VALUES (?, ?, ?)")
-      .run(hashToken('verify-me'), user.id, new Date(Date.now() + 3_600_000).toISOString());
+    addUser(d, 'user-1', 'user@example.test', 1);
+    d.db.prepare("UPDATE users SET mfa_secret = 'secret', mfa_enabled_at = datetime('now') WHERE id = 'user-1'").run();
+    d.db.prepare('INSERT INTO email_verification_tokens (token, user_id, expires_at) VALUES (?, ?, ?)')
+      .run(hashToken('verify-me'), 'user-1', new Date(Date.now() + 3_600_000).toISOString());
     const b = browserAt(ORIGIN);
     const url = new URL('/auth/verify?token=verify-me', ORIGIN);
     expect(await redirectOf(() => verify({ url, cookies: b } as any))).toBe('/dashboard');
     const session = b.jar.get('arc_session');
     expect(session).toBeTruthy();
-    expect(await sessionUser(d, session!)).toMatchObject({ id: user.id });
+
+    const hb = browserAt(ORIGIN, { arc_session: session! });
+    const dashboard = new URL('/dashboard', ORIGIN);
+    const event: any = { cookies: hb, url: dashboard, request: new Request(dashboard), locals: {} };
+    await d.handle({ event, resolve: async () => new Response('ok') } as any);
+    expect(event.locals.user).toBeNull();
   });
 });
