@@ -1,6 +1,6 @@
 import { redirect, type Cookies } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { deploymentIsHttps } from '$lib/server/auth';
+import { clearCookie, deploymentIsHttps } from '$lib/server/auth';
 import { getDb } from '$lib/server/db';
 
 // Clear the pending-invite cookie when it holds this link's token, so a dead
@@ -10,7 +10,7 @@ import { getDb } from '$lib/server/db';
 function clearPendingInviteFor(cookies: Cookies, token: string): void {
   const pending = cookies.get('arc_pending_invite');
   if (pending !== undefined && (pending === token || !/^[0-9a-f]{64}$/.test(pending))) {
-    cookies.delete('arc_pending_invite', { path: '/' });
+    clearCookie(cookies, 'arc_pending_invite');
   }
 }
 
@@ -59,7 +59,7 @@ export const GET: RequestHandler = async ({ params, locals, cookies }) => {
     acceptInvite();
 
     // Clear pending invite cookie if it exists
-    cookies.delete('arc_pending_invite', { path: '/' });
+    clearCookie(cookies, 'arc_pending_invite');
 
     throw redirect(302, `/dashboard?joined=${encodeURIComponent(invitation.org_name)}`);
   }

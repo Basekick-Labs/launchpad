@@ -1,6 +1,6 @@
 import type { Handle } from '@sveltejs/kit';
 import { env } from '$env/dynamic/private';
-import { verifyToken } from '$lib/server/auth';
+import { clearCookie, verifyToken } from '$lib/server/auth';
 import { getDb } from '$lib/server/db';
 import { purgeExpiredInstances, refreshAllInstanceHealth } from '$lib/server/instance';
 import { evaluateAlerts } from '$lib/server/alertEvaluator';
@@ -97,12 +97,12 @@ export const handle: Handle = async ({ event, resolve }) => {
           is_operator: !!dbUser.is_operator,
         };
       } else {
-        event.cookies.delete('arc_session', { path: '/' });
+        clearCookie(event.cookies, 'arc_session');
         event.locals.user = null;
       }
     } else {
       // Invalid token — clear cookie
-      event.cookies.delete('arc_session', { path: '/' });
+      clearCookie(event.cookies, 'arc_session');
       event.locals.user = null;
     }
   } else {

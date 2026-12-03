@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { env } from '$env/dynamic/private';
 import { dev } from '$app/environment';
+import type { Cookies } from '@sveltejs/kit';
 
 export const JWT_SECRET = env.LAUNCHPAD_JWT_SECRET || (dev ? 'dev-secret-change-in-production' : '');
 if (!JWT_SECRET) {
@@ -96,6 +97,18 @@ export const sessionCookieOptions = {
   sameSite: 'lax' as const,
   maxAge: 60 * 60 * 24 * 7,
 };
+
+/**
+ * Clear a cookie this app set. Every cookie here is set with `path: '/'` and
+ * `secure: deploymentIsHttps`; the delete must carry the same `secure`, because
+ * SvelteKit otherwise defaults it to true (false only on http://localhost) and a
+ * browser ignores a `Secure` Set-Cookie sent from a plain-HTTP origin. On a
+ * plain-HTTP deployment the clearing header would then be dropped and the cookie
+ * would survive logout. Use this instead of `cookies.delete` everywhere.
+ */
+export function clearCookie(cookies: Cookies, name: string): void {
+  cookies.delete(name, { path: '/', secure: deploymentIsHttps });
+}
 
 export function generateResourceId(): string {
   const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
