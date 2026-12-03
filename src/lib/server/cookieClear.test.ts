@@ -276,3 +276,71 @@ describe('cookie clears go through clearCookie', () => {
     expect(readFileSync(join(root, 'lib', 'server', 'auth.ts'), 'utf-8')).toContain('export function clearCookie(');
   });
 });
+
+describe('logout revokes the session server-side', () => {
+  const ORIGIN = 'http://omarchy:3000';
+
+  // Runs the session hook for a request carrying this token; returns the user it resolved.
+  async function sessionUser(d: Deployment, token: string) {
+    const b = browserAt(ORIGIN, { arc_session: token });
+    const url = new URL('/dashboard', ORIGIN);
+    const event: any = { cookies: b, url, request: new Request(url), locals: {} };
+    await d.handle({ event, resolve: async () => new Response('ok') } as any);
+    return event.locals.user as { id: string } | null;
+  }
+
+  async function signedIn(d: Deployment) {
+    const user = addUser(d, 'user-1', 'user@example.test');
+    const token = d.auth.createToken({ userId: user.id, email: user.email, name: 'Test' }, 0);
+    expect(await sessionUser(d, token)).toMatchObject({ id: user.id });
+    return { user, token };
+  }
+
+  async function logoutWith(d: Deployment, token: string, origin: string | null) {
+    const locals = { user: await sessionUser(d, token) };
+    const url = new URL('/api/v1/auth/logout', ORIGIN);
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (origin !== null) headers.origin = origin;
+    const b = browserAt(ORIGIN, { arc_session: token });
+    const res = await d.logout({ cookies: b, locals, request: new Request(url, { method: 'POST', headers }), url } as any);
+    expect(res.status).toBe(200);
+    expect(b.jar.has('arc_session')).toBe(false);
+  }
+
+  const tokenVersion = (d: Deployment, id: string) =>
+    (d.db.prepare('SELECT token_version FROM users WHERE id = ?').get(id) as { token_version: number }).token_version;
+
+  it('a same-origin logout bumps token_version, and the old token is then rejected', async () => {
+    const d = await deployment(ORIGIN);
+    const { user, token } = await signedIn(d);
+    await logoutWith(d, token, ORIGIN);
+    expect(tokenVersion(d, user.id)).toBe(1);
+    expect(await sessionUser(d, token)).toBeNull();
+  });
+
+  it.each([
+    ['from another origin', 'https://attacker.example'],
+    ['without an Origin header', null],
+  ])('a logout %s only clears the cookie', async (_label, origin) => {
+    const d = await deployment(ORIGIN);
+    const { user, token } = await signedIn(d);
+    await logoutWith(d, token, origin);
+    expect(tokenVersion(d, user.id)).toBe(0);
+    expect(await sessionUser(d, token)).toMatchObject({ id: user.id });
+  });
+
+  it('email verification issues a session that is valid for a user whose token_version moved on', async () => {
+    const d = await deployment(ORIGIN);
+    const verify = (await import('../../routes/auth/verify/+server')).GET;
+    const { hashToken } = await import('./email');
+    const user = addUser(d, 'user-1', 'user@example.test', 2);
+    d.db.prepare("INSERT INTO email_verification_tokens (token, user_id, expires_at) VALUES (?, ?, ?)")
+      .run(hashToken('verify-me'), user.id, new Date(Date.now() + 3_600_000).toISOString());
+    const b = browserAt(ORIGIN);
+    const url = new URL('/auth/verify?token=verify-me', ORIGIN);
+    expect(await redirectOf(() => verify({ url, cookies: b } as any))).toBe('/dashboard');
+    const session = b.jar.get('arc_session');
+    expect(session).toBeTruthy();
+    expect(await sessionUser(d, session!)).toMatchObject({ id: user.id });
+  });
+});

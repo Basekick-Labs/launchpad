@@ -32,7 +32,7 @@
   }
 
   async function signOut() {
-    await fetch('/api/v1/auth/logout', { method: 'POST' });
+    await fetch('/api/v1/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
     goto('/login');
   }
 </script>
