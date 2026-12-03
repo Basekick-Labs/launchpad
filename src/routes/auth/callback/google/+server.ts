@@ -3,7 +3,7 @@ import type { RequestHandler } from './$types';
 import { v4 as uuidv4 } from 'uuid';
 import { env } from '$env/dynamic/private';
 import { getDb } from '$lib/server/db';
-import { createToken, sessionCookieOptions } from '$lib/server/auth';
+import { clearCookie, createToken, sessionCookieOptions } from '$lib/server/auth';
 import { sendWelcomeEmail } from '$lib/server/email';
 import { isRateLimited } from '$lib/server/ratelimit';
 
@@ -24,7 +24,7 @@ export const GET: RequestHandler = async ({ url, cookies, getClientAddress }) =>
   if (!code || !state || state !== storedState) {
     throw redirect(302, '/login?error=oauth_failed');
   }
-  cookies.delete('google_oauth_state', { path: '/' });
+  clearCookie(cookies, 'google_oauth_state');
 
   // Exchange code for access token (Google requires form-encoded body)
   const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
