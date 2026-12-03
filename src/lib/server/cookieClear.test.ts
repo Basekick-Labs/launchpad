@@ -356,6 +356,13 @@ describe('logout revokes the session server-side', () => {
     expect(tokenVersion(d, user.id)).toBe(1);
   });
 
+  it('a LAUNCHPAD_BASE_URL without a scheme never matches Origin: null', async () => {
+    const d = await deployment('localhost:3000');
+    const { user, token } = await signedIn(d);
+    await logoutWith(d, token, 'null');
+    expect(tokenVersion(d, user.id)).toBe(0);
+  });
+
   it('a logged-out same-origin logout clears the cookie and writes nothing', async () => {
     const d = await deployment(ORIGIN);
     const prepare = vi.spyOn(d.db, 'prepare');

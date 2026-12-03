@@ -11,7 +11,10 @@ const CONFIGURED_ORIGIN = (() => {
   const raw = env.LAUNCHPAD_BASE_URL?.trim();
   if (!raw) return null;
   try {
-    return new URL(raw).origin;
+    // A value without an http(s) scheme (e.g. "host:3000") parses with the
+    // opaque origin "null", which must never match a browser's `Origin: null`.
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null;
   } catch {
     return null;
   }
